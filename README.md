@@ -22,7 +22,7 @@ a very lightweight link shortener written in go
 **remember to check [how to set this up securely](#auth-and-security)**
 
 ## with docker
-`docker run -p 7291:7291 -v ./shorty:/app/data ghcr.io/hackysphere/shorty`
+`docker run -p 7291:7291 -v ./shorty:/data ghcr.io/hackysphere/shorty`
 
 ## with docker compose
 
@@ -31,12 +31,12 @@ services:
   shorty:
     image: ghcr.io/hackysphere/shorty
     environment:
-        # SHORTY_DIR: ./data
+        # SHORTY_DATA_DIR: ./data/
         # SHORTY_LOG_IP: 1
     ports:
       - 7291:7291
     volumes:
-      - ./shorty:/app/data
+      - ./shorty:/data
     restart: unless-stopped
 ```
 
@@ -71,7 +71,7 @@ remember that depending on the way that auth is done, it can affect how the API 
 
 # config
 config is passed through environment variables
-* `SHORTY_DIR`: path to directory to store log files and database (default `./data`)
+* `SHORTY_DATA_DIR`: path to directory to store log files and database (default `./data`)
 * `SHORTY_LOG_IP`: whether to log IPs in log files/output (default `1` (true))
   * to disable all identifiable tracking, turn this setting off
 
