@@ -6,7 +6,7 @@ COPY *.go *.tmpl *.html ./
 RUN GOOS=linux CGO_ENABLED=0 go build -v -ldflags "-w -s" -trimpath -o /shorty
 
 FROM scratch
-WORKDIR /
-COPY --from=builder /shorty /shorty
+WORKDIR /app
+COPY --from=builder /shorty /app/shorty
 EXPOSE 7291
-CMD ["/shorty"]
+CMD ["/app/shorty"]

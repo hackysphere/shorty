@@ -1,7 +1,9 @@
 package main
 
 import (
+	"database/sql"
 	_ "embed"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
@@ -12,6 +14,8 @@ import (
 	"runtime/debug"
 	"strconv"
 	"time"
+
+	_ "github.com/ncruces/go-sqlite3/driver"
 )
 
 // TODO: maybe merge the version with the config struct??
@@ -52,12 +56,71 @@ func (d *templateAdminData) WriteTemplate(w io.Writer) {
 	}
 }
 
-// table1: domain | redirect url
-// table2: slug | domain (LINKED) | longurl | usage count | usage limit | expiry datetime
-// remember to close connections, enable linked keys and cascading deletions, and set a schema number for later potential use
-// FIXME:
-type DB struct {
-	database any
+var db *ShortyDB
+
+type ShortyDB struct{ *sql.DB } // FIXME: add methods: {Create, Get, Set, Delete}{Domain, Link}, Get{Domains, Links} (10 methods)
+type Domain struct {
+	Domain   string
+	Redirect string
+}
+type Link struct {
+	ID         int
+	Domain     string
+	Slug       string
+	LongURL    string
+	UsageCount int
+	UsageLimit int       // NOTE: 0=none, -1=disabled
+	Expiry     time.Time // NOTE: check if time is set by calling Link.Expiry.IsZero()
+}
+
+// Creates a new DB sqlite database. filePath is the simple path to the database file
+func NewShortyDB(filePath string) (*ShortyDB, error) {
+	var db *sql.DB
+	var err error
+	var schemaVer int
+	execIfNoErr := func(query string) {
+		if err == nil {
+			_, err = db.Exec(query)
+		}
+	}
+
+	db, err = sql.Open("sqlite3", "file:"+filePath+"?_pragma=foreign_keys(true)")
+	if err != nil {
+		return nil, err
+	}
+
+	err = db.QueryRow("PRAGMA user_version").Scan(&schemaVer)
+	if err != nil {
+		return nil, err
+	}
+	if schemaVer == 0 {
+		execIfNoErr("PRAGMA user_version = 1")
+	} else if schemaVer > 1 {
+		return nil, errors.New(fmt.Sprintf("database schema version %v greater than 1", schemaVer))
+	}
+
+	execIfNoErr(`CREATE TABLE IF NOT EXISTS Domains (
+		domain TEXT NOT NULL UNIQUE PRIMARY KEY,
+		redirect TEXT
+	) STRICT`)
+	// the primary key is automatically set if it is omitted
+	execIfNoErr(`CREATE TABLE IF NOT EXISTS Links (
+		id INTEGER PRIMARY KEY,
+		domain TEXT NOT NULL,
+		slug TEXT NOT NULL,
+		longurl TEXT NOT NULL,
+		usage_count INTEGER NOT NULL,
+		usage_limit INTEGER,
+		expiry TEXT,
+		FOREIGN KEY(domain)
+			REFERENCES Domains (domain)
+			ON DELETE CASCADE
+	) STRICT`)
+
+	if err != nil {
+		return nil, err
+	}
+	return &ShortyDB{db}, nil
 }
 
 // Logs the IP of the request with the domain using the template string t.
@@ -190,10 +253,17 @@ func main() {
 		os.O_WRONLY|os.O_CREATE|os.O_APPEND,
 		0644,
 	)
+
+	db, err = NewShortyDB(config.DataDir + "/shorty.db")
+	if err != nil {
+		fmt.Println("Error when setting up database\n", err)
+		os.Exit(1)
+	}
+
 	if err != nil {
 		// adding a notice of when shorty started to make a "divider" would have no effect, because there is no persistent file to log to
 		logger = slog.New(slog.NewTextHandler(os.Stderr, nil))
-		logger.Warn("Could not make " + config.DataDir + "shorty.log" + ", only logging to console, error: "+err.Error())
+		logger.Warn("Could not make " + config.DataDir + "/shorty.log" + ", only logging to console, error: " + err.Error())
 	} else {
 		logger = slog.New(slog.NewMultiHandler(
 			slog.NewTextHandler(os.Stderr, nil),

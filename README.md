@@ -22,7 +22,7 @@ a very lightweight link shortener written in go
 **remember to check [how to set this up securely](#auth-and-security)**
 
 ## with docker
-`docker run -p 7291:7291 -v ./shorty:/data ghcr.io/hackysphere/shorty`
+`docker run -p 7291:7291 -v ./shorty:/app/data ghcr.io/hackysphere/shorty`
 
 ## with docker compose
 
@@ -36,7 +36,7 @@ services:
     ports:
       - 7291:7291
     volumes:
-      - ./shorty:/data
+      - ./shorty:/app/data
     restart: unless-stopped
 ```
 
