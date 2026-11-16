@@ -128,7 +128,7 @@
 </head>
 
 <body>
-	<h1><a href="">shorty</a> v{{ShortyVersion}}</h1>
+	<h1><a href="">shorty</a> {{ShortyVersion}}</h1>
 
 	{{if ne .NoticeError ""}}
 	<div class="noticebox noticebox-error" type="error">
@@ -148,33 +148,34 @@
 
 	<div class="horizontalcenter"> <div class="timebox">current utc date and time (as of page load): <span>{{CurrentUTCDateTime}}</span></div> </div>
 
+	{{if .Domains}}
 	<h2>create link</h2>
-	<div class="formbox"> <span>you haven't added a domain yet! add one below</span> </div>
 	<div class="formbox">
 		<form method="post" class="flex">
 			<input name="url" type="url" placeholder="long URL (required)" required>
 			<select name="domain" required>
-				<!-- GOTMPL: repeat for each domain -->
-				<option>[[GOTMPL: domain]]</option>
+				{{range .Domains}}
+				<option>{{.Domain}}</option>
+				{{end}}
 			</select>
-			<!-- GOTMPL: validate this URL slug and generate one if needed -->
 			<input name="slug" placeholder="short URL slug">
 			<input name="expiry" type="datetime-local" placeholder="expiry date (UTC)">
 			<input name="usagelimit" type="number" placeholder="usage limit" min="-1">
 			<button name="action" value="new-link">create</button>
 		</form>
 	</div>
+	{{end}}
 
 	<h2>add domain</h2>
 	<div class="formbox">
 		<form method="post" class="flex">
-			<!-- GOTMPL: validate this domain -->
 			<input name="domain" placeholder="domain (required)" required>
 			<input name="redirect" type="url" placeholder="root redirect">
 			<button name="action" value="new-domain">add domain</button>
 		</form>
 	</div>
 
+	{{if .Domains}}
 	<h2>domains</h2>
 	<table class="domaintable">
 		<thead>
@@ -185,27 +186,34 @@
 			</tr>
 		</thead>
 
+		{{range .Domains}}
 		<tr>
-			<form id="[[GOTMPL: any unique ID]]" method="post"></form>
-			<input form="[[GOTMPL: ID of the tr form element]]" name="domain" value="[[GOTMPL: domain]]" hidden>
+			<form id="{{.Domain}}" method="post"></form>
+			<input form="{{.Domain}}" name="domain" value="{{.Domain}}" hidden>
 
-			<td>[[GOTMPL: domain]]</td>
+			<td>{{.Domain}}</td>
 			<td>
-				<!-- GOTMPL: choose one of the below *2* depending if there is a root redirect -->
-				<a href="[[GOTMPL: url]]">[[GOTMPL: url]]</a><br>
+				{{if .Redirect}}
+				<a href="{{.Redirect}}">{{.Redirect}}</a><br>
+				{{else}}
 				<span>no redirect</span><br>
-				<input form="[[GOTMPL: ID of the tr form element]]" name="redirect" type="url" placeholder="new redirect url">
+				{{end}}
+
+				<input form="{{.Domain}}" name="redirect" type="url" placeholder="new redirect url">
 			</td>
 			<td>
 				<div class="flexwrapper">
-					<button form="[[GOTMPL: ID of the tr form element]]" name="action" value="update-domain">update</button>
-					<button form="[[GOTMPL: ID of the tr form element]]" name="action" value="delete-domain-url">remove redirect</button>
-					<button form="[[GOTMPL: ID of the tr form element]]" name="action" value="delete-domain" class="destructive-button">delete</button>
+					<button form="{{.Domain}}" name="action" value="update-domain">update</button>
+					<button form="{{.Domain}}" name="action" value="delete-domain-url">remove redirect</button>
+					<button form="{{.Domain}}" name="action" value="delete-domain" class="destructive-button">delete</button>
 				</div>
 			</td>
 		</tr>
+		{{end}}
 	</table>
+	{{end}}
 
+	{{if .Links}}
 	<h2>links</h2>
 	<table class="linktable">
 		<thead>
@@ -218,24 +226,27 @@
 			</tr>
 		</thead>
 
+		{{range .Links}}
 		<tr>
-			<form id="[[GOTMPL: any unique ID]]" method="post"></form>
-			<input form="[[GOTMPL: ID of the tr form element]]" name="domain" value="[[GOTMPL: domain]]" hidden>
-			<input form="[[GOTMPL: ID of the tr form element]]" name="slug" value="[[GOTMPL: slug]]" hidden>
+			<form id="{{.ID}}" method="post"></form>
+			<input form="{{.ID}}" name="linkid" value="{{.ID}}" hidden>
 
-			<td><a href="[[GOTMPL: short link]]">[[GOTMPL: full short link]]</a></td>
-			<td><a href="[[GOTMPL: long link]]">[[GOTMPL: long link, cut off with `...` if too long]]</a></td>
-			<td><span>[[GOTMPL: YYYY-MM-DD HH:MM expiry OR `indefinite`]]</span><br><input form="[[GOTMPL: ID of the tr form element]]" name="expiry" type="datetime-local"></td>
-			<td>[[GOTMPL: link usage count]]/<input form="[[GOTMPL: ID of the tr form element]]" name="usagelimit" class="usagechanger" type="number" placeholder="[[GOTMPL: usage limit OR `-1`]]" min="-1"></td>
+			<td><a href="https://{{.Domain}}/{{.Slug}}">https://{{.Domain}}/{{.Slug}}</a></td>
+			<td><a href="{{.LongURL}}">{{ShortenURL .LongURL}}</a></td>
+			<td><span>{{if not .Expiry.IsZero}}{{call .Expiry.Format "2006-01-02 15:04:05"}}{{else}}indefinite{{end}}</span><br><input form="{{.ID}}" name="expiry" type="datetime-local"></td>
+			<td>{{.UsageCount}}<input form="{{.ID}}" name="usagelimit" class="usagechanger" type="number" placeholder="{{.UsageLimit}}" min="-1"></td>
 			<td>
 				<div class="flexwrapper">
-					<button form="[[GOTMPL: ID of the tr form element]]" name="action" value="update-link">update</button>
-					<button form="[[GOTMPL: ID of the tr form element]]" name="action" value="delete-link-date">remove date</button>
-					<button form="[[GOTMPL: ID of the tr form element]]" name="action" value="delete-link" class="destructive-button">delete</button>
+					<button form="{{.ID}}" name="action" value="update-link">update</button>
+					<button form="{{.ID}}" name="action" value="delete-link-date">remove date</button>
+					<button form="{{.ID}}" name="action" value="delete-link" class="destructive-button">delete</button>
 				</div>
 			</td>
 		</tr>
+		{{end}}
 	</table>
+	{{end}}
+
 	<footer>
 		<p><a href="https://github.com/hackysphere/shorty">source code</a></p>
 	</footer>

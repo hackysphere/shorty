@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"database/sql"
 	_ "embed"
 	"errors"
@@ -37,6 +38,10 @@ var templateAdmin = template.Must(
 		Funcs(template.FuncMap{
 			"CurrentUTCDateTime": func() string { return time.Now().UTC().Format(time.DateTime) },
 			"ShortyVersion":      func() string { return shortyVersion },
+			"ShortenURL": func(u string) string {
+				// FIXME: shorten u to keep domain but remove link portion as much as needed
+				return u
+			},
 		}).
 		Parse(templateAdminFile),
 )
@@ -46,19 +51,48 @@ type templateAdminData struct {
 	NoticeError  string
 	NoticeCreate string
 	NoticeInfo   string
+
+	Domains []Domain
+	Links   []Link
 }
 
-func (d *templateAdminData) WriteTemplate(w io.Writer) {
-	// FIXME: add domains and links when parsing
-	err := templateAdmin.Execute(w, d)
+// Parses admin template, returns true if successful, false if not
+func (d *templateAdminData) WriteTemplate(w http.ResponseWriter) {
+	sendError := func(text string, err error) {
+		w.WriteHeader(500)
+		io.WriteString(w, "Internal Server Error!!")
+		logger.Error(text + ": " + err.Error())
+	}
+
+	domains, err := db.GetDomains()
 	if err != nil {
-		logger.Error("Error when parsing admin template: " + err.Error())
+		sendError("Error when getting domains for admin template", err)
+		return
+	}
+	links, err := db.GetLinks()
+	if err != nil {
+		sendError("Error when getting links for admin template", err)
+		return
+	}
+
+	d.Domains = domains
+	d.Links = links
+	buf := bytes.NewBufferString("")
+	err = templateAdmin.Execute(buf, d)
+	if err != nil {
+		sendError("Error when executing admin template", err)
+		return
+	}
+
+	_, err = buf.WriteTo(w)
+	if err != nil {
+		logger.Error("Failed to write out of admin template buffer")
 	}
 }
 
 var db *ShortyDB
 
-type ShortyDB struct{ *sql.DB } // FIXME: add methods: {Create, Get, Set, Delete}{Domain, Link}, Get{Domains, Links} (10 methods)
+type ShortyDB struct{ db *sql.DB } // FIXME: add methods: {Get, Create, Set, Delete}{Domain, Link}
 type Domain struct {
 	Domain   string
 	Redirect string
@@ -109,9 +143,9 @@ func NewShortyDB(filePath string) (*ShortyDB, error) {
 		domain TEXT NOT NULL,
 		slug TEXT NOT NULL,
 		longurl TEXT NOT NULL,
-		usage_count INTEGER NOT NULL,
-		usage_limit INTEGER,
-		expiry TEXT,
+		usage_count INTEGER NOT NULL DEFAULT 0,
+		usage_limit INTEGER NOT NULL DEFAULT 0,
+		expiry TEXT NOT NULL DEFAULT '0001-01-01 00:00:00',
 		FOREIGN KEY(domain)
 			REFERENCES Domains (domain)
 			ON DELETE CASCADE
@@ -121,6 +155,40 @@ func NewShortyDB(filePath string) (*ShortyDB, error) {
 		return nil, err
 	}
 	return &ShortyDB{db}, nil
+}
+
+func (d *ShortyDB) GetDomains() (result []Domain, err error) {
+	rows, err := d.db.Query("SELECT domain, redirect FROM Domains")
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		row := Domain{}
+		if err = rows.Scan(&row.Domain, &row.Redirect); err != nil {
+			return
+		}
+		result = append(result, row)
+	}
+	err = rows.Err()
+	return
+}
+
+func (d *ShortyDB) GetLinks() (result []Link, err error) {
+	rows, err := d.db.Query("SELECT id, domain, slug, longurl, usage_count, usage_limit, expiry FROM Links")
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		row := Link{}
+		if err = rows.Scan(&row.ID, &row.Domain, &row.Slug, &row.LongURL, &row.UsageCount, &row.UsageLimit, &row.Expiry); err != nil {
+			return
+		}
+		result = append(result, row)
+	}
+	err = rows.Err()
+	return
 }
 
 // Logs the IP of the request with the domain using the template string t.
@@ -166,14 +234,24 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		// slug (optional): short slug chosen by user
 		// expiry (optional): expiry date and time in UTC chosen by user (form returns in YYYY-MM-DDTHH:MM)
 		// usagelimit (optional): max usage for link
+
+		// validate url so that it is a valid url
+		// validate slug so that it is a valid url first-level path
+		// validate expiry for time.Time
+		// validate usagelimit for int
 		action = "creating a link"
 	case "new-domain":
 		// domain
 		// redirect (optional): root redirect url
+
+		// validate domain so that it is a valid domain (w/o http or https)
+		// validate redirect so that it is a valid url
 		action = "adding a domain"
 	case "update-domain":
 		// domain
 		// redirect (optional)
+
+		// validate redirect so that it is a valid url
 		action = "updating a domain"
 	case "delete-domain-url":
 		// domain
@@ -186,6 +264,9 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		// slug
 		// expiry (optional)
 		// usagelimit (optional)
+
+		// validate expiry for time.Time
+		// validate usagelimit for int
 		action = "updating a link's expiry"
 	case "delete-link-date":
 		// domain
@@ -213,7 +294,7 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		adminPage.NoticeInfo = action
 		adminPage.WriteTemplate(w)
 	}
-	logIpAccess("executed admin action on %v from %v", r)
+	logIpAccess("executed admin action on %v from %v", r) // FIXME: be more descriptive
 }
 
 func handleShortUrl(w http.ResponseWriter, r *http.Request) {
