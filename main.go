@@ -10,10 +10,12 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"time"
 
 	_ "github.com/ncruces/go-sqlite3/driver"
@@ -56,7 +58,7 @@ type templateAdminData struct {
 	Links   []Link
 }
 
-// Parses admin template, returns true if successful, false if not
+// WriteTemplate parses admin template, returns true if successful, false if not
 func (d *templateAdminData) WriteTemplate(w http.ResponseWriter) {
 	sendError := func(text string, err error) {
 		w.WriteHeader(500)
@@ -92,7 +94,6 @@ func (d *templateAdminData) WriteTemplate(w http.ResponseWriter) {
 
 var db *ShortyDB
 
-type ShortyDB struct{ db *sql.DB } // FIXME: add methods: {Get, Create, Set, Delete}{Domain, Link}
 type Domain struct {
 	Domain   string
 	Redirect string
@@ -107,7 +108,9 @@ type Link struct {
 	Expiry     time.Time // NOTE: check if time is set by calling Link.Expiry.IsZero()
 }
 
-// Creates a new DB sqlite database. filePath is the simple path to the database file
+type ShortyDB struct{ db *sql.DB } // FIXME: add methods: {Create, Get}Link {Set, Delete}{Domain, Link}
+
+// NewShortyDB creates a new DB sqlite database. filePath is the simple path to the database file
 func NewShortyDB(filePath string) (*ShortyDB, error) {
 	var db *sql.DB
 	var err error
@@ -191,6 +194,38 @@ func (d *ShortyDB) GetLinks() (result []Link, err error) {
 	return
 }
 
+func (db *ShortyDB) CreateDomain(d Domain) error {
+	// TODO: validate domain
+	// - no schemes
+	// - ports are valid
+	// - maybe only allow punycode?
+	domain := strings.ToLower(d.Domain)
+
+	_, err := db.GetDomain(domain) // seems to be the easiest/most "standardized" way to check for this?
+	if err != sql.ErrNoRows {
+		return errors.New("domain already exists")
+	}
+
+	if d.Redirect != "" {
+		redirect, err := url.ParseRequestURI(d.Redirect)
+		if err != nil {
+			return err
+		}
+		if redirect.Host == "" {
+			return errors.New("redirect is not a valid URL")
+		}
+	}
+
+	_, err = db.db.Exec("INSERT INTO Domains (domain, redirect) VALUES (?, ?)", domain, d.Redirect)
+	return err
+}
+
+func (db *ShortyDB) GetDomain(domain string) (out Domain, err error) {
+	row := db.db.QueryRow("SELECT domain, redirect FROM Domains WHERE domain = ?", domain)
+	err = row.Scan(&out.Domain, &out.Redirect)
+	return
+}
+
 // Logs the IP of the request with the domain using the template string t.
 // The first %v is replaced with the request host, the second is replaced with the request IP or the X-Forwarded-For header if it exists.
 func logIpAccess(t string, r *http.Request) {
@@ -205,16 +240,25 @@ func logIpAccess(t string, r *http.Request) {
 
 // FIXME:
 func handleAdminPost(w http.ResponseWriter, r *http.Request) {
+	// FIXME: most io.WriteString errors are unhandled, so maybe handle them? or don't since you won't be able to write a 500 anyways??
+
 	// first check if json or form
 	// then get action
 	// then get keys
 	// then go through the switcher
 	// then either return as adminPage or json
 
-	r.ParseForm()
-	jsonMode := r.Form.Has("json")
 	adminPage := &templateAdminData{}
 
+	err := r.ParseForm()
+	if err != nil {
+		w.WriteHeader(500)
+		io.WriteString(w, "Internal Server Error!!")
+		logger.Error("Error when parsing admin form: " + err.Error())
+		return
+	}
+
+	jsonMode := r.Form.Has("json")
 	if !jsonMode {
 		if !r.Form.Has("action") {
 			adminPage.NoticeError = "No action was given!"
@@ -241,12 +285,14 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		// validate usagelimit for int
 		action = "creating a link"
 	case "new-domain":
-		// domain
-		// redirect (optional): root redirect url
-
-		// validate domain so that it is a valid domain (w/o http or https)
-		// validate redirect so that it is a valid url
 		action = "adding a domain"
+		err := db.CreateDomain(Domain{Domain: r.Form.Get("domain"), Redirect: r.Form.Get("redirect")})
+		if err != nil {
+			adminPage.NoticeError = "Error when adding domain: " + err.Error()
+			logger.Error(adminPage.NoticeError)
+			break
+		}
+		adminPage.NoticeCreate = "Added domain " + r.Form.Get("domain")
 	case "update-domain":
 		// domain
 		// redirect (optional)
@@ -291,10 +337,15 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	if jsonMode {
 		io.WriteString(w, action)
 	} else {
+		if adminPage.NoticeError != "" {
+			w.WriteHeader(400)
+			logIpAccess("failed to execute admin action "+action+" on %v from %v; error: "+adminPage.NoticeError, r)
+		} else {
+			logIpAccess("executed admin action on %v from %v", r)
+		}
 		adminPage.NoticeInfo = action
 		adminPage.WriteTemplate(w)
 	}
-	logIpAccess("executed admin action on %v from %v", r) // FIXME: be more descriptive
 }
 
 func handleShortUrl(w http.ResponseWriter, r *http.Request) {
@@ -305,8 +356,18 @@ func handleShortUrl(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleRootPath(w http.ResponseWriter, r *http.Request) {
-	// FIXME: check if redirect on root, otherwise 404
-	io.WriteString(w, r.Host)
+	domain, err := db.GetDomain(r.Host)
+	if err == sql.ErrNoRows {
+		io.WriteString(w, html404)
+		logIpAccess("accessed unset domain %v from %v", r)
+		return
+	}
+
+	if domain.Redirect != "" {
+		http.Redirect(w, r, domain.Redirect, 302)
+	} else {
+		io.WriteString(w, html404)
+	}
 	logIpAccess("accessed root of %v from %v", r)
 }
 
@@ -329,11 +390,6 @@ func main() {
 		fmt.Println("Error when making data directory\n", err)
 		os.Exit(1)
 	}
-	logfile, err := os.OpenFile(
-		filepath.Join(config.DataDir, "shorty.log"),
-		os.O_WRONLY|os.O_CREATE|os.O_APPEND,
-		0644,
-	)
 
 	db, err = NewShortyDB(config.DataDir + "/shorty.db")
 	if err != nil {
@@ -341,6 +397,11 @@ func main() {
 		os.Exit(1)
 	}
 
+	logfile, err := os.OpenFile(
+		filepath.Join(config.DataDir, "shorty.log"),
+		os.O_WRONLY|os.O_CREATE|os.O_APPEND,
+		0644,
+	)
 	if err != nil {
 		// adding a notice of when shorty started to make a "divider" would have no effect, because there is no persistent file to log to
 		logger = slog.New(slog.NewTextHandler(os.Stderr, nil))
