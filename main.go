@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	"database/sql"
 	_ "embed"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"html/template"
 	"io"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"net/url"
 	"os"
@@ -44,8 +46,10 @@ var templateAdmin = template.Must(
 			"CurrentUTCDateTime": func() string { return time.Now().UTC().Format(time.DateTime) },
 			"ShortyVersion":      func() string { return shortyVersion },
 			"ShortenURL": func(u string) string {
-				// FIXME: shorten u to keep domain but remove link portion as much as needed
-				return u
+				if len(u) < 45 {
+					return u
+				}
+				return string(u[:45]) + "..."
 			},
 		}).
 		Parse(templateAdminFile),
@@ -105,8 +109,8 @@ type Link struct {
 	Slug       string
 	LongURL    string
 	UsageCount int
-	UsageLimit int       // NOTE: 0=none, -1=disabled
-	Expiry     time.Time // NOTE: check if time is set by calling Link.Expiry.IsZero()
+	UsageLimit int
+	Expiry     time.Time
 }
 
 type ShortyDB struct{ db *sql.DB }
@@ -235,6 +239,68 @@ func (db *ShortyDB) DeleteDomain(domain string) error {
 	return execMustAffectRows("DELETE FROM Domains WHERE domain = ?", domain)
 }
 
+func (db *ShortyDB) CreateLink(link Link) error {
+	if _, err := db.GetDomain(link.Domain); err != nil {
+		return errors.New("domain not found")
+	}
+	if err := isValidLink(link.LongURL); err != nil {
+		return errors.New("invalid longurl")
+	}
+	if link.UsageLimit < -1 {
+		return errors.New("usage limit is less than -1")
+	}
+
+	slug := link.Slug
+	if slug == "" {
+		attempts := 0
+		for {
+			slug = generateSlug()
+			if _, err := db.GetLinkByData(link.Domain, slug); err == sql.ErrNoRows {
+				break
+			}
+			attempts++
+			if attempts > 100_000 {
+				return errors.New("cannot generate random slug, try setting one")
+			}
+		}
+	} else {
+		if strings.ContainsRune(slug, '/') {
+			return errors.New("link slug contains path elements")
+		}
+		slug = url.PathEscape(slug)
+	}
+
+	if _, err := db.GetLinkByData(link.Domain, slug); err == nil {
+		return errors.New("short URL already exists")
+	}
+
+	_, err := db.db.Exec(
+		"INSERT INTO Links (domain, slug, longurl, usage_limit, expiry) VALUES (?, ?, ?, ?, ?)",
+		link.Domain,
+		slug,
+		link.LongURL,
+		link.UsageLimit,
+		link.Expiry.Format(time.DateTime),
+	)
+	return err
+}
+
+func (db *ShortyDB) GetLinkByID(id int) (link Link, err error) {
+	row := db.db.QueryRow("SELECT id, domain, slug, longurl, usage_count, usage_limit, expiry FROM Links WHERE id = ?", id)
+	err = row.Scan(&link.ID, &link.Domain, &link.Slug, &link.LongURL, &link.UsageCount, &link.UsageLimit, &link.Expiry)
+	return
+}
+
+func (db *ShortyDB) GetLinkByData(domain string, slug string) (link Link, err error) {
+	row := db.db.QueryRow("SELECT id, domain, slug, longurl, usage_count, usage_limit, expiry FROM Links WHERE domain = ? AND slug = ?", domain, slug)
+	err = row.Scan(&link.ID, &link.Domain, &link.Slug, &link.LongURL, &link.UsageCount, &link.UsageLimit, &link.Expiry)
+	return
+}
+
+func (db *ShortyDB) DeleteLink(id int) error {
+	return execMustAffectRows("DELETE FROM Links WHERE id = ?", id)
+}
+
 func convertDomain(domain string) (string, error) {
 	lowerDomain := strings.ToLower(domain)
 	splitDomain := strings.Split(lowerDomain, ":")
@@ -254,7 +320,7 @@ func convertDomain(domain string) (string, error) {
 		if port < 0 || port > 65535 {
 			return "", errors.New("invalid port number")
 		}
-		normalizedDomain += ":"+splitDomain[1]
+		normalizedDomain += ":" + splitDomain[1]
 	}
 	return normalizedDomain, nil
 }
@@ -281,6 +347,16 @@ func execMustAffectRows(query string, args ...any) error {
 	return nil
 }
 
+func generateSlug() string {
+	var slug []byte
+	charset := "abcdefghkmnpqrstuvwxyz"
+	for range 5 {
+		loc, _ := rand.Int(rand.Reader, big.NewInt(int64(len(charset))))
+		slug = append(slug, charset[int(loc.Int64())])
+	}
+	return string(slug)
+}
+
 // Logs the IP of the request with the domain using the template string t.
 // The first %v is replaced with the request host, the second is replaced with the request IP or the X-Forwarded-For header if it exists.
 func logIpAccess(t string, r *http.Request) {
@@ -293,9 +369,10 @@ func logIpAccess(t string, r *http.Request) {
 	}
 }
 
-// FIXME:
 func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	// FIXME: most io.WriteString errors are unhandled, so maybe handle them? or don't since you won't be able to write a 500 anyways??
+	// FIXME: most of the validation is happening in the database methods; move validation steps into this function instead
+	// FIXME: some of the error handling in actions here is not very nice to look at/read
 
 	logIpAccess("got admin action on %v from %v", r)
 	adminPage := &templateAdminData{}
@@ -348,21 +425,43 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		adminPage.NoticeInfo = fmt.Sprintf("Deleted domain %v", domain)
 
 	case "new-link":
-		// url: long url to shorten
-		// domain: domain to use
-		// slug (optional): short slug chosen by user
-		// expiry (optional): expiry date and time in UTC chosen by user (form returns in YYYY-MM-DDTHH:MM)
-		// usagelimit (optional): max usage for link
+		link := Link{
+			Domain:  r.Form.Get("domain"),
+			Slug:    r.Form.Get("slug"),
+			LongURL: r.Form.Get("url"),
+		}
+		expiry := r.Form.Get("expiry")
+		usagelimit := r.Form.Get("usagelimit")
 
-		// validate url so that it is a valid url
-		// validate slug so that it is a valid url first-level path
-		// validate expiry for time.Time
-		// validate usagelimit for int
-		adminPage.NoticeInfo = "creating a link"
+		if usagelimit != "" {
+			usageInt, err := strconv.ParseInt(r.Form.Get("usagelimit"), 10, 64)
+			if err != nil {
+				adminPage.NoticeError = fmt.Sprintf("Error when creating short link on domain %v: invalid usage limit", link.Domain)
+				break
+			}
+			link.UsageLimit = int(usageInt)
+		}
+
+		if expiry != "" {
+			date, err := time.Parse("2006-01-02T15:04", expiry)
+			if err != nil {
+				adminPage.NoticeError = fmt.Sprintf("Error when creating short link on domain %v: invalid date", link.Domain)
+				break
+			}
+			link.Expiry = date
+		}
+
+		err := db.CreateLink(link)
+		if err != nil {
+			adminPage.NoticeError = fmt.Sprintf("Error when creating short link on domain %v: %v", link.Domain, err)
+			break
+		}
+		adminPage.NoticeCreate = fmt.Sprintf("Created short link on domain %v", link.Domain)
 
 	case "update-link":
-		// domain
-		// slug
+		// FIXME: implement
+
+		// linkid
 		// expiry (optional)
 		// usagelimit (optional)
 
@@ -371,14 +470,24 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		adminPage.NoticeInfo = "updating a link's expiry"
 
 	case "delete-link-date":
-		// domain
-		// slug
+		// FIXME: implement
+
+		// linkid
 		adminPage.NoticeInfo = "deleting a link's expiry"
 
 	case "delete-link":
-		// domain
-		// slug
-		adminPage.NoticeInfo = "deleting a link"
+		linkIDStr := r.Form.Get("linkid")
+		linkID, err := strconv.ParseInt(linkIDStr, 10, 64)
+		if err != nil {
+			adminPage.NoticeError = fmt.Sprintf("Error when deleting link %v: linkID is not a number", linkID)
+			break
+		}
+		err = db.DeleteLink(int(linkID))
+		if err != nil {
+			adminPage.NoticeError = fmt.Sprintf("Error when deleting link %v: %v", linkID, err)
+			break
+		}
+		adminPage.NoticeInfo = fmt.Sprintf("Deleted link %v", linkID)
 
 	default:
 		if action == "" {
@@ -407,16 +516,38 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// TODO: clean up the error handling in this function
 func handleShortUrl(w http.ResponseWriter, r *http.Request) {
-	// FIXME: check if link is valid and redirect
 	slug := r.PathValue("slug")
-	io.WriteString(w, "link access - domain: "+r.Host+", slug: "+slug)
 	logIpAccess("accessed link "+slug+" of %v from %v", r)
+	link, err := db.GetLinkByData(r.Host, slug)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			w.WriteHeader(404)
+			io.WriteString(w, html404)
+			return
+		}
+		w.WriteHeader(500)
+		io.WriteString(w, "Internal Server Error!!")
+		return
+	}
+
+	if link.UsageCount < link.UsageLimit || link.UsageLimit == 0 {
+		if time.Now().Compare(link.Expiry) == -1 || link.Expiry.IsZero() {
+			// FIXME: update usage count
+			http.Redirect(w, r, link.LongURL, 302)
+			return
+		}
+	}
+
+	w.WriteHeader(404)
+	io.WriteString(w, html404)
 }
 
 func handleRootPath(w http.ResponseWriter, r *http.Request) {
 	domain, err := db.GetDomain(r.Host)
 	if err == sql.ErrNoRows {
+		w.WriteHeader(404)
 		io.WriteString(w, html404)
 		logIpAccess("accessed unset domain %v from %v", r)
 		return
@@ -425,6 +556,7 @@ func handleRootPath(w http.ResponseWriter, r *http.Request) {
 	if domain.Redirect != "" {
 		http.Redirect(w, r, domain.Redirect, 302)
 	} else {
+		w.WriteHeader(404)
 		io.WriteString(w, html404)
 	}
 	logIpAccess("accessed root of %v from %v", r)

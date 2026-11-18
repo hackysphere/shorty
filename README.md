@@ -46,9 +46,9 @@ services:
 1. start the app: `./shorty`
 
 # auth and security
-shorty assumes that you are using a reverse proxy. **DO NOT EXPOSE shorty PUBLICLY WITHOUT ONE!!!**
+shorty assumes that you are using a (properly set up) reverse proxy. **DO NOT EXPOSE shorty PUBLICLY WITHOUT ONE!!!**
 
-tls/ssl/https is handled through your reverse proxy
+tls/ssl/https is handled through your reverse proxy; X-Forwarded-For headers are trusted automatically
 
 auth is also handled through your reverse proxy, as the management page has no auth. to control access, set up rules in your proxy to only allow requests that use basic auth/mTLS/forward auth/etc.
 
@@ -64,10 +64,6 @@ example.com {
     reverse_proxy localhost:7291
 }
 ```
-
-remember that depending on the way that auth is done, it can affect how the API can be used outside of the browser
-
-(eg: if using authelia with forced 2FA, using curl with basic auth will not work, as you will need an session cookie)
 
 # config
 config is passed through environment variables

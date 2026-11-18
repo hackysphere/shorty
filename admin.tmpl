@@ -230,10 +230,10 @@
 			<form id="{{.ID}}" method="post"></form>
 			<input form="{{.ID}}" name="linkid" value="{{.ID}}" hidden>
 
-			<td><a href="https://{{.Domain}}/{{.Slug}}">https://{{.Domain}}/{{.Slug}}</a></td>
+			<td><a href="http://{{.Domain}}/{{.Slug}}">http://{{.Domain}}/{{.Slug}}</a></td>
 			<td><a href="{{.LongURL}}">{{ShortenURL .LongURL}}</a></td>
-			<td><span>{{if not .Expiry.IsZero}}{{call .Expiry.Format "2006-01-02 15:04:05"}}{{else}}indefinite{{end}}</span><br><input form="{{.ID}}" name="expiry" type="datetime-local"></td>
-			<td>{{.UsageCount}}<input form="{{.ID}}" name="usagelimit" class="usagechanger" type="number" placeholder="{{.UsageLimit}}" min="-1"></td>
+			<td><span>{{if not .Expiry.IsZero}}{{.Expiry.Format "2006-01-02 15:04:05"}}{{else}}indefinite{{end}}</span><br><input form="{{.ID}}" name="expiry" type="datetime-local"></td>
+			<td>{{.UsageCount}}/<input form="{{.ID}}" name="usagelimit" class="usagechanger" type="number" placeholder="{{.UsageLimit}}" min="-1"></td>
 			<td>
 				<div class="flexwrapper">
 					<button form="{{.ID}}" name="action" value="update-link">update</button>
