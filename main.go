@@ -29,6 +29,8 @@ var config = struct {
 }{"data", true}
 var logger *slog.Logger
 
+var db *ShortyDB
+
 //go:embed 404.html
 var html404 string
 
@@ -92,8 +94,6 @@ func (d *templateAdminData) WriteTemplate(w http.ResponseWriter) {
 	}
 }
 
-var db *ShortyDB
-
 type Domain struct {
 	Domain   string
 	Redirect string
@@ -108,7 +108,7 @@ type Link struct {
 	Expiry     time.Time // NOTE: check if time is set by calling Link.Expiry.IsZero()
 }
 
-type ShortyDB struct{ db *sql.DB } // FIXME: add methods: {Create, Get}Link {Set, Delete}{Domain, Link}
+type ShortyDB struct{ db *sql.DB }
 
 // NewShortyDB creates a new DB sqlite database. filePath is the simple path to the database file
 func NewShortyDB(filePath string) (*ShortyDB, error) {
@@ -160,8 +160,8 @@ func NewShortyDB(filePath string) (*ShortyDB, error) {
 	return &ShortyDB{db}, nil
 }
 
-func (d *ShortyDB) GetDomains() (result []Domain, err error) {
-	rows, err := d.db.Query("SELECT domain, redirect FROM Domains")
+func (db *ShortyDB) GetDomains() (result []Domain, err error) {
+	rows, err := db.db.Query("SELECT domain, redirect FROM Domains")
 	if err != nil {
 		return
 	}
@@ -177,8 +177,8 @@ func (d *ShortyDB) GetDomains() (result []Domain, err error) {
 	return
 }
 
-func (d *ShortyDB) GetLinks() (result []Link, err error) {
-	rows, err := d.db.Query("SELECT id, domain, slug, longurl, usage_count, usage_limit, expiry FROM Links")
+func (db *ShortyDB) GetLinks() (result []Link, err error) {
+	rows, err := db.db.Query("SELECT id, domain, slug, longurl, usage_count, usage_limit, expiry FROM Links")
 	if err != nil {
 		return
 	}
@@ -201,22 +201,18 @@ func (db *ShortyDB) CreateDomain(d Domain) error {
 	// - maybe only allow punycode?
 	domain := strings.ToLower(d.Domain)
 
-	_, err := db.GetDomain(domain) // seems to be the easiest/most "standardized" way to check for this?
-	if err != sql.ErrNoRows {
+	// seems to be the easiest/most "standardized" way to check for this?
+	if _, err := db.GetDomain(domain); err != sql.ErrNoRows {
 		return errors.New("domain already exists")
 	}
 
 	if d.Redirect != "" {
-		redirect, err := url.ParseRequestURI(d.Redirect)
-		if err != nil {
+		if err := isLinkValid(d.Redirect); err != nil {
 			return err
-		}
-		if redirect.Host == "" {
-			return errors.New("redirect is not a valid URL")
 		}
 	}
 
-	_, err = db.db.Exec("INSERT INTO Domains (domain, redirect) VALUES (?, ?)", domain, d.Redirect)
+	_, err := db.db.Exec("INSERT INTO Domains (domain, redirect) VALUES (?, ?)", domain, d.Redirect)
 	return err
 }
 
@@ -224,6 +220,41 @@ func (db *ShortyDB) GetDomain(domain string) (out Domain, err error) {
 	row := db.db.QueryRow("SELECT domain, redirect FROM Domains WHERE domain = ?", domain)
 	err = row.Scan(&out.Domain, &out.Redirect)
 	return
+}
+
+func (db *ShortyDB) SetDomainRedirect(domain string, redirect string) error {
+	if redirect != "" {
+		if err := isLinkValid(redirect); err != nil {
+			return err
+		}
+	}
+	return execMustAffectRows("UPDATE Domains SET redirect = ? WHERE domain = ?", redirect, domain)
+}
+
+func (db *ShortyDB) DeleteDomain(domain string) error {
+	return execMustAffectRows("DELETE FROM Domains WHERE domain = ?", domain)
+}
+
+func isLinkValid(link string) error {
+	parsed, err := url.ParseRequestURI(link)
+	if err != nil {
+		return err
+	}
+	if parsed.Host == "" {
+		return errors.New("link is not a valid URL")
+	}
+	return nil
+}
+
+func execMustAffectRows(query string, args ...any) error {
+	result, err := db.db.Exec(query, args...)
+	if err != nil {
+		return err
+	}
+	if affected, _ := result.RowsAffected(); affected == 0 {
+		return errors.New("item was not found")
+	}
+	return nil
 }
 
 // Logs the IP of the request with the domain using the template string t.
@@ -242,36 +273,56 @@ func logIpAccess(t string, r *http.Request) {
 func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	// FIXME: most io.WriteString errors are unhandled, so maybe handle them? or don't since you won't be able to write a 500 anyways??
 
-	// first check if json or form
-	// then get action
-	// then get keys
-	// then go through the switcher
-	// then either return as adminPage or json
-
+	logIpAccess("got admin action on %v from %v", r)
 	adminPage := &templateAdminData{}
 
 	err := r.ParseForm()
 	if err != nil {
+		logger.Error(fmt.Sprintf("Error when parsing admin form: %v", err))
 		w.WriteHeader(500)
 		io.WriteString(w, "Internal Server Error!!")
-		logger.Error("Error when parsing admin form: " + err.Error())
 		return
 	}
 
 	jsonMode := r.Form.Has("json")
-	if !jsonMode {
-		if !r.Form.Has("action") {
-			adminPage.NoticeError = "No action was given!"
-			w.WriteHeader(400)
-			adminPage.WriteTemplate(w)
-			logIpAccess("failed to execute admin action on %v from %v", r)
-			return
-		}
-	}
-
 	action := r.Form.Get("action")
 
 	switch action {
+	case "new-domain":
+		domain, redirect := r.Form.Get("domain"), r.Form.Get("redirect")
+		err := db.CreateDomain(Domain{Domain: domain, Redirect: redirect})
+		if err != nil {
+			adminPage.NoticeError = fmt.Sprintf("Error when adding domain %v: %v", domain, err)
+			break
+		}
+		if redirect != "" {
+			adminPage.NoticeCreate = fmt.Sprintf("Added domain %v with redirect %v", domain, redirect)
+		} else {
+			adminPage.NoticeCreate = fmt.Sprintf("Added domain %v with no redirect", domain)
+		}
+
+	case "update-domain":
+		domain, redirect := r.Form.Get("domain"), r.Form.Get("redirect")
+		err := db.SetDomainRedirect(domain, redirect)
+		if err != nil {
+			adminPage.NoticeError = fmt.Sprintf("Error when changing domain redirect for %v: %v", domain, err)
+			break
+		}
+		if redirect != "" {
+			adminPage.NoticeInfo = fmt.Sprintf("Updated domain redirect for %v: %v", domain, redirect)
+		} else {
+			adminPage.NoticeInfo = fmt.Sprintf("Removed redirect for domain %v", domain)
+		}
+
+	case "delete-domain":
+		domain := r.Form.Get("domain")
+		err := db.DeleteDomain(domain)
+		if err != nil {
+			adminPage.NoticeError = fmt.Sprintf("Error when deleting domain %v: %v", domain, err)
+			break
+		}
+		adminPage.NoticeInfo = fmt.Sprintf("Deleted domain %v", domain)
+
 	case "new-link":
 		// url: long url to shorten
 		// domain: domain to use
@@ -283,28 +334,8 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		// validate slug so that it is a valid url first-level path
 		// validate expiry for time.Time
 		// validate usagelimit for int
-		action = "creating a link"
-	case "new-domain":
-		action = "adding a domain"
-		err := db.CreateDomain(Domain{Domain: r.Form.Get("domain"), Redirect: r.Form.Get("redirect")})
-		if err != nil {
-			adminPage.NoticeError = "Error when adding domain: " + err.Error()
-			logger.Error(adminPage.NoticeError)
-			break
-		}
-		adminPage.NoticeCreate = "Added domain " + r.Form.Get("domain")
-	case "update-domain":
-		// domain
-		// redirect (optional)
+		adminPage.NoticeInfo = "creating a link"
 
-		// validate redirect so that it is a valid url
-		action = "updating a domain"
-	case "delete-domain-url":
-		// domain
-		action = "deleting a domain's root redirect"
-	case "delete-domain":
-		// domain
-		action = "deleting a domain"
 	case "update-link":
 		// domain
 		// slug
@@ -313,37 +344,41 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 
 		// validate expiry for time.Time
 		// validate usagelimit for int
-		action = "updating a link's expiry"
+		adminPage.NoticeInfo = "updating a link's expiry"
+
 	case "delete-link-date":
 		// domain
 		// slug
-		action = "deleting a link's expiry"
+		adminPage.NoticeInfo = "deleting a link's expiry"
+
 	case "delete-link":
 		// domain
 		// slug
-		action = "deleting a link"
+		adminPage.NoticeInfo = "deleting a link"
+
 	default:
-		w.WriteHeader(400)
-		if jsonMode {
-			io.WriteString(w, "invalid action")
+		if action == "" {
+			adminPage.NoticeError = "No action given!"
 		} else {
-			adminPage.NoticeError = "Invalid action given"
-			adminPage.WriteTemplate(w)
+			adminPage.NoticeError = "Invalid action given!"
 		}
-		logIpAccess("failed to execute admin action on %v from %v", r)
-		return
+	}
+
+	if adminPage.NoticeError != "" {
+		w.WriteHeader(400)
+		logger.Error(adminPage.NoticeError)
+	}
+	if adminPage.NoticeCreate != "" {
+		w.WriteHeader(201)
+		logger.Info(adminPage.NoticeCreate)
+	}
+	if adminPage.NoticeInfo != "" {
+		logger.Info(adminPage.NoticeInfo)
 	}
 
 	if jsonMode {
-		io.WriteString(w, action)
+		// FIXME: implement
 	} else {
-		if adminPage.NoticeError != "" {
-			w.WriteHeader(400)
-			logIpAccess("failed to execute admin action "+action+" on %v from %v; error: "+adminPage.NoticeError, r)
-		} else {
-			logIpAccess("executed admin action on %v from %v", r)
-		}
-		adminPage.NoticeInfo = action
 		adminPage.WriteTemplate(w)
 	}
 }
