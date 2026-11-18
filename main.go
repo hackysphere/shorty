@@ -19,6 +19,7 @@ import (
 	"time"
 
 	_ "github.com/ncruces/go-sqlite3/driver"
+	"golang.org/x/net/idna"
 )
 
 // TODO: maybe merge the version with the config struct??
@@ -195,11 +196,10 @@ func (db *ShortyDB) GetLinks() (result []Link, err error) {
 }
 
 func (db *ShortyDB) CreateDomain(d Domain) error {
-	// TODO: validate domain
-	// - no schemes
-	// - ports are valid
-	// - maybe only allow punycode?
-	domain := strings.ToLower(d.Domain)
+	domain, err := convertDomain(d.Domain)
+	if err != nil {
+		return errors.New("invalid domain")
+	}
 
 	// seems to be the easiest/most "standardized" way to check for this?
 	if _, err := db.GetDomain(domain); err != sql.ErrNoRows {
@@ -207,12 +207,12 @@ func (db *ShortyDB) CreateDomain(d Domain) error {
 	}
 
 	if d.Redirect != "" {
-		if err := isLinkValid(d.Redirect); err != nil {
+		if err := isValidLink(d.Redirect); err != nil {
 			return err
 		}
 	}
 
-	_, err := db.db.Exec("INSERT INTO Domains (domain, redirect) VALUES (?, ?)", domain, d.Redirect)
+	_, err = db.db.Exec("INSERT INTO Domains (domain, redirect) VALUES (?, ?)", domain, d.Redirect)
 	return err
 }
 
@@ -224,7 +224,7 @@ func (db *ShortyDB) GetDomain(domain string) (out Domain, err error) {
 
 func (db *ShortyDB) SetDomainRedirect(domain string, redirect string) error {
 	if redirect != "" {
-		if err := isLinkValid(redirect); err != nil {
+		if err := isValidLink(redirect); err != nil {
 			return err
 		}
 	}
@@ -235,7 +235,31 @@ func (db *ShortyDB) DeleteDomain(domain string) error {
 	return execMustAffectRows("DELETE FROM Domains WHERE domain = ?", domain)
 }
 
-func isLinkValid(link string) error {
+func convertDomain(domain string) (string, error) {
+	lowerDomain := strings.ToLower(domain)
+	splitDomain := strings.Split(lowerDomain, ":")
+	if len(splitDomain) < 1 || len(splitDomain) > 2 {
+		return "", errors.New("domain has invalid number of parts")
+	}
+
+	normalizedDomain, err := idna.Registration.ToASCII(splitDomain[0])
+	if err != nil {
+		return "", err
+	}
+	if len(splitDomain) == 2 {
+		port, err := strconv.ParseInt(splitDomain[1], 10, 64)
+		if err != nil {
+			return "", err
+		}
+		if port < 0 || port > 65535 {
+			return "", errors.New("invalid port number")
+		}
+		normalizedDomain += ":"+splitDomain[1]
+	}
+	return normalizedDomain, nil
+}
+
+func isValidLink(link string) error {
 	parsed, err := url.ParseRequestURI(link)
 	if err != nil {
 		return err

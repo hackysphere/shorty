@@ -15,7 +15,7 @@ a very lightweight link shortener written in go
 - link usage tracking
 - single endpoint for admin and api
 - single go file
-- only one go dependency
+- only two go dependencies
 - no javascript!
 
 # quickstart
