@@ -138,7 +138,7 @@ func NewShortyDB(filePath string) (*ShortyDB, error) {
 	if schemaVer == 0 {
 		execIfNoErr("PRAGMA user_version = 1")
 	} else if schemaVer > 1 {
-		return nil, errors.New(fmt.Sprintf("database schema version %v greater than 1", schemaVer))
+		return nil, fmt.Errorf("database schema version %v greater than 1", schemaVer)
 	}
 
 	execIfNoErr(`CREATE TABLE IF NOT EXISTS Domains (
@@ -247,7 +247,7 @@ func (db *ShortyDB) CreateLink(link Link) error {
 		return errors.New("invalid longurl")
 	}
 	if link.UsageLimit < -1 {
-		return errors.New("usage limit is less than -1")
+		return fmt.Errorf("usage limit %v is less than -1", link.UsageLimit)
 	}
 
 	slug := link.Slug
@@ -295,6 +295,21 @@ func (db *ShortyDB) GetLinkByData(domain string, slug string) (link Link, err er
 	row := db.db.QueryRow("SELECT id, domain, slug, longurl, usage_count, usage_limit, expiry FROM Links WHERE domain = ? AND slug = ?", domain, slug)
 	err = row.Scan(&link.ID, &link.Domain, &link.Slug, &link.LongURL, &link.UsageCount, &link.UsageLimit, &link.Expiry)
 	return
+}
+
+func (db *ShortyDB) IncrementLinkUsage(id int) error {
+	return execMustAffectRows("UPDATE Links SET usage_count = usage_count + 1 WHERE id = ?", id)
+}
+
+func (db *ShortyDB) SetLinkExpiry(id int, expiry time.Time) error {
+	return execMustAffectRows("UPDATE Links SET expiry = ? WHERE id = ?", expiry.Format(time.DateTime), id)
+}
+
+func (db *ShortyDB) SetLinkUsageLimit(id int, limit int) error {
+	if limit < -1 {
+		return fmt.Errorf("usage limit %v less than -1", limit)
+	}
+	return execMustAffectRows("UPDATE Links SET usage_limit = ? WHERE id = ?", limit, id)
 }
 
 func (db *ShortyDB) DeleteLink(id int) error {
@@ -373,6 +388,8 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	// FIXME: most io.WriteString errors are unhandled, so maybe handle them? or don't since you won't be able to write a 500 anyways??
 	// FIXME: most of the validation is happening in the database methods; move validation steps into this function instead
 	// FIXME: some of the error handling in actions here is not very nice to look at/read
+	// FIXME: improve the way errors are printed to console
+	// FIXME: make errors more uniform
 
 	logIpAccess("got admin action on %v from %v", r)
 	adminPage := &templateAdminData{}
@@ -459,35 +476,80 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		adminPage.NoticeCreate = fmt.Sprintf("Created short link on domain %v", link.Domain)
 
 	case "update-link":
-		// FIXME: implement
+		var (
+			idStr     = r.Form.Get("linkid")
+			expiryStr = r.Form.Get("expiry")
+			limitStr  = r.Form.Get("usagelimit")
+			expiry    time.Time
+			limit     int64
+		)
 
-		// linkid
-		// expiry (optional)
-		// usagelimit (optional)
+		id, err := strconv.ParseInt(idStr, 10, 64)
+		if err != nil {
+			adminPage.NoticeError = "Failed to parse link ID when deleting link expiry"
+			break
+		}
 
-		// validate expiry for time.Time
-		// validate usagelimit for int
-		adminPage.NoticeInfo = "updating a link's expiry"
+		if expiryStr == "" && limitStr == "" {
+			adminPage.NoticeError = fmt.Sprintf("No values to update given for link %v", id)
+			break
+		}
+
+		if expiryStr != "" {
+			expiry, err = time.Parse("2006-01-02T15:04", expiryStr)
+			if err != nil {
+				adminPage.NoticeError = fmt.Sprintf("Failed to parse new expiry for link %v: %v", id, err)
+				break
+			}
+			err = db.SetLinkExpiry(int(id), expiry)
+			if err != nil {
+				adminPage.NoticeError = fmt.Sprintf("Failed to update expiry for link %v: %v", id, err)
+				break
+			}
+		}
+		if limitStr != "" {
+			limit, err = strconv.ParseInt(limitStr, 10, 64)
+			if err != nil {
+				adminPage.NoticeError = fmt.Sprintf("Failed to parse new usage limit for link %v: %v", id, err)
+				break
+			}
+			err = db.SetLinkUsageLimit(int(id), int(limit))
+			if err != nil {
+				adminPage.NoticeError = fmt.Sprintf("Failed to update usage limit for link %v: %v", id, err)
+				break
+			}
+		}
+
+		adminPage.NoticeInfo = fmt.Sprintf("Updated link %v", id)
 
 	case "delete-link-date":
-		// FIXME: implement
-
-		// linkid
-		adminPage.NoticeInfo = "deleting a link's expiry"
+		idString := r.Form.Get("linkid")
+		var expiry time.Time
+		id, err := strconv.ParseInt(idString, 10, 64)
+		if err != nil {
+			adminPage.NoticeError = "Failed to parse link ID when deleting link expiry"
+			break
+		}
+		err = db.SetLinkExpiry(int(id), expiry)
+		if err != nil {
+			adminPage.NoticeError = fmt.Sprintf("Error when deleting link %v expiry: %v", id, err)
+			break
+		}
+		adminPage.NoticeInfo = fmt.Sprintf("Removed expiry for link %v", id)
 
 	case "delete-link":
-		linkIDStr := r.Form.Get("linkid")
-		linkID, err := strconv.ParseInt(linkIDStr, 10, 64)
+		idStr := r.Form.Get("linkid")
+		id, err := strconv.ParseInt(idStr, 10, 64)
 		if err != nil {
-			adminPage.NoticeError = fmt.Sprintf("Error when deleting link %v: linkID is not a number", linkID)
+			adminPage.NoticeError = fmt.Sprintf("Error when deleting link %v: linkID is not a number", id)
 			break
 		}
-		err = db.DeleteLink(int(linkID))
+		err = db.DeleteLink(int(id))
 		if err != nil {
-			adminPage.NoticeError = fmt.Sprintf("Error when deleting link %v: %v", linkID, err)
+			adminPage.NoticeError = fmt.Sprintf("Error when deleting link %v: %v", id, err)
 			break
 		}
-		adminPage.NoticeInfo = fmt.Sprintf("Deleted link %v", linkID)
+		adminPage.NoticeInfo = fmt.Sprintf("Deleted link %v", id)
 
 	default:
 		if action == "" {
@@ -519,6 +581,12 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 // TODO: clean up the error handling in this function
 func handleShortUrl(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
+	sendError := func(err error) {
+		w.WriteHeader(500)
+		io.WriteString(w, "Internal Server Error!!")
+		logger.Error(fmt.Sprintf("Error when accessing link %v: %v", slug, err))
+	}
+
 	logIpAccess("accessed link "+slug+" of %v from %v", r)
 	link, err := db.GetLinkByData(r.Host, slug)
 	if err != nil {
@@ -527,14 +595,17 @@ func handleShortUrl(w http.ResponseWriter, r *http.Request) {
 			io.WriteString(w, html404)
 			return
 		}
-		w.WriteHeader(500)
-		io.WriteString(w, "Internal Server Error!!")
+		sendError(err)
 		return
 	}
 
 	if link.UsageCount < link.UsageLimit || link.UsageLimit == 0 {
 		if time.Now().Compare(link.Expiry) == -1 || link.Expiry.IsZero() {
-			// FIXME: update usage count
+			err = db.IncrementLinkUsage(link.ID)
+			if err != nil {
+				sendError(err)
+				return
+			}
 			http.Redirect(w, r, link.LongURL, 302)
 			return
 		}

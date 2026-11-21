@@ -217,6 +217,7 @@
 	<table class="linktable">
 		<thead>
 			<tr>
+				<th>id</th>
 				<th>short URL</th>
 				<th>long URL</th>
 				<th>expiry date (UTC)</th>
@@ -230,6 +231,7 @@
 			<form id="{{.ID}}" method="post"></form>
 			<input form="{{.ID}}" name="linkid" value="{{.ID}}" hidden>
 
+			<td>{{.ID}}</td>
 			<td><a href="http://{{.Domain}}/{{.Slug}}">http://{{.Domain}}/{{.Slug}}</a></td>
 			<td><a href="{{.LongURL}}">{{ShortenURL .LongURL}}</a></td>
 			<td><span>{{if not .Expiry.IsZero}}{{.Expiry.Format "2006-01-02 15:04:05"}}{{else}}indefinite{{end}}</span><br><input form="{{.ID}}" name="expiry" type="datetime-local"></td>
