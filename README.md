@@ -22,14 +22,14 @@ a very lightweight link shortener written in go
 **remember to check [how to set this up securely](#auth-and-security)**
 
 ## with docker
-`docker run -p 7291:7291 -v ./shorty:/app/data ghcr.io/hackysphere/shorty`
+`docker run -p 7291:7291 -v ./shorty:/app/data ghcr.io/hackysphere/shorty:v1`
 
 ## with docker compose
 
 ```yaml
 services:
   shorty:
-    image: ghcr.io/hackysphere/shorty
+    image: ghcr.io/hackysphere/shorty:v1
     environment:
         # SHORTY_DATA_DIR: ./data/
         # SHORTY_LOG_IP: 1
@@ -50,20 +50,7 @@ shorty assumes that you are using a (properly set up) reverse proxy. **DO NOT EX
 
 tls/ssl/https is handled through your reverse proxy; X-Forwarded-For headers are trusted automatically
 
-auth is also handled through your reverse proxy, as the management page has no auth. to control access, set up rules in your proxy to only allow requests that use basic auth/mTLS/forward auth/etc.
-
-here is an example for caddy using basic auth:
-```caddy
-example.com {
-    @auth path /admin /admin/
-    basic_auth @auth argon2id {
-        # use `caddy hash-password -a argon2id` to make the hash
-        # this example uses the password "password"
-        admin $argon2id$v=19$m=65536,t=3,p=4$3QFswjaJnL1WWEqmIJ9yDg$RBsWxBm0yrzfZLsT6epQMMzG1vCWGI2lNXSS86lAy28
-    }
-    reverse_proxy localhost:7291
-}
-```
+TODO: implement auth for admin page as that will be the better way to do this
 
 # config
 config is passed through environment variables
@@ -91,7 +78,6 @@ if you want more functionality, consider checking out [shlink](https://shlink.io
 
 # api
 the frontend and api are both accessible from the admin page of the server `/admin`; functionality depends on the type of request (GET or POST)  
-remember to use whatever auth scheme you set up when making your requests  
 omitting the `?json` from urls will expect and return data as if it was the webui, which is not documented here
 
 <!-- TODO: api routes -->

@@ -199,6 +199,12 @@ func (db *ShortyDB) GetLinks() (result []Link, err error) {
 	return
 }
 
+func (db *ShortyDB) GetDomain(domain string) (out Domain, err error) {
+	row := db.db.QueryRow("SELECT domain, redirect FROM Domains WHERE domain = ?", domain)
+	err = row.Scan(&out.Domain, &out.Redirect)
+	return
+}
+
 func (db *ShortyDB) CreateDomain(d Domain) error {
 	domain, err := convertDomain(d.Domain)
 	if err != nil {
@@ -220,12 +226,6 @@ func (db *ShortyDB) CreateDomain(d Domain) error {
 	return err
 }
 
-func (db *ShortyDB) GetDomain(domain string) (out Domain, err error) {
-	row := db.db.QueryRow("SELECT domain, redirect FROM Domains WHERE domain = ?", domain)
-	err = row.Scan(&out.Domain, &out.Redirect)
-	return
-}
-
 func (db *ShortyDB) SetDomainRedirect(domain string, redirect string) error {
 	if redirect != "" {
 		if err := isValidLink(redirect); err != nil {
@@ -237,6 +237,18 @@ func (db *ShortyDB) SetDomainRedirect(domain string, redirect string) error {
 
 func (db *ShortyDB) DeleteDomain(domain string) error {
 	return execMustAffectRows("DELETE FROM Domains WHERE domain = ?", domain)
+}
+
+func (db *ShortyDB) GetLinkByID(id int) (link Link, err error) {
+	row := db.db.QueryRow("SELECT id, domain, slug, longurl, usage_count, usage_limit, expiry FROM Links WHERE id = ?", id)
+	err = row.Scan(&link.ID, &link.Domain, &link.Slug, &link.LongURL, &link.UsageCount, &link.UsageLimit, &link.Expiry)
+	return
+}
+
+func (db *ShortyDB) GetLinkByData(domain string, slug string) (link Link, err error) {
+	row := db.db.QueryRow("SELECT id, domain, slug, longurl, usage_count, usage_limit, expiry FROM Links WHERE domain = ? AND slug = ?", domain, slug)
+	err = row.Scan(&link.ID, &link.Domain, &link.Slug, &link.LongURL, &link.UsageCount, &link.UsageLimit, &link.Expiry)
+	return
 }
 
 func (db *ShortyDB) CreateLink(link Link) error {
@@ -283,18 +295,6 @@ func (db *ShortyDB) CreateLink(link Link) error {
 		link.Expiry.Format(time.DateTime),
 	)
 	return err
-}
-
-func (db *ShortyDB) GetLinkByID(id int) (link Link, err error) {
-	row := db.db.QueryRow("SELECT id, domain, slug, longurl, usage_count, usage_limit, expiry FROM Links WHERE id = ?", id)
-	err = row.Scan(&link.ID, &link.Domain, &link.Slug, &link.LongURL, &link.UsageCount, &link.UsageLimit, &link.Expiry)
-	return
-}
-
-func (db *ShortyDB) GetLinkByData(domain string, slug string) (link Link, err error) {
-	row := db.db.QueryRow("SELECT id, domain, slug, longurl, usage_count, usage_limit, expiry FROM Links WHERE domain = ? AND slug = ?", domain, slug)
-	err = row.Scan(&link.ID, &link.Domain, &link.Slug, &link.LongURL, &link.UsageCount, &link.UsageLimit, &link.Expiry)
-	return
 }
 
 func (db *ShortyDB) IncrementLinkUsage(id int) error {
