@@ -19,6 +19,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	_ "github.com/ncruces/go-sqlite3/driver"
@@ -26,6 +27,10 @@ import (
 )
 
 const JSDateTimeFormat = "2006-01-02T15:04"
+const SlugCharset = "abcdefghkmnpqrstuvwxyz"
+const AuthSessionCharset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+
+const rateLimitAuthLimit = 30 // 30 invalid auths per minute per IP
 
 // this is not in the config struct because it is not set by the user
 var shortyVersion = func() string { i, _ := debug.ReadBuildInfo(); return i.Main.Version }()
@@ -36,10 +41,15 @@ var config = struct {
 }{"data", true}
 var logger *slog.Logger
 
+var auth *AuthManager
 var db *ShortyDB
 
 //go:embed 404.html
 var html404 string
+
+// FIXME: temporarily disabling until routes are using this
+// //go:embed login.html
+// var htmlLogin string
 
 //go:embed admin.tmpl
 var templateAdminFile string
@@ -103,6 +113,142 @@ func (d *templateAdminData) WriteTemplate(w http.ResponseWriter) {
 	}
 }
 
+type rateLimitSession struct {
+	requestCount int
+	initialTS    time.Time
+}
+
+type AuthManager struct {
+	passwordFile *os.File
+	passwordLock sync.RWMutex
+	password     string // NOTE: also lock passwordLock when using
+	db           *ShortyDB
+	rateLimitDB  map[string]rateLimitSession
+	rlDBLock     sync.RWMutex
+}
+
+func NewAuthManager(passwordFilePath string, shortyDB *ShortyDB) (*AuthManager, error) {
+	pwFile, err := os.OpenFile(passwordFilePath, os.O_CREATE|os.O_RDWR, 0644)
+	if err != nil {
+		return nil, err
+	}
+	passwordArr, err := io.ReadAll(pwFile)
+	password := string(passwordArr)
+	// FIXME: error if file is invalid hash?? maybe??? but how to check?
+	if len(password) == 0 {
+		// FIXME: generate random password
+		// FIXME: hashing password
+		password = "EXAMPLE"
+		if _, err := pwFile.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
+		if _, err := io.WriteString(pwFile, password); err != nil {
+			return nil, err
+		}
+		fmt.Printf("Generated initial password: %v\nMake sure to change it!!!\n", password)
+	}
+
+	authmanager := AuthManager{
+		passwordFile: pwFile,
+		password:     password,
+		db:           shortyDB,
+		rateLimitDB:  make(map[string]rateLimitSession),
+	}
+	return &authmanager, nil
+}
+
+// returns true if ok, false if over rate limit
+func (am *AuthManager) RateLimitCheck(ip string) bool {
+	am.rlDBLock.RLock()
+	defer am.rlDBLock.Unlock()
+	elem, ok := am.rateLimitDB[ip]
+	if !ok {
+		return true
+	}
+	if time.Now().After(elem.initialTS.Add(time.Minute)) {
+		// "deletion" is handled in RateLimitAdd when the request count needs to be updated again
+		// (i just don't want to handle nested locking)
+		return true
+	}
+	if elem.requestCount <= rateLimitAuthLimit {
+		return true
+	}
+	return false
+}
+
+func (am *AuthManager) RateLimitAdd(ip string) {
+	am.rlDBLock.Lock()
+	defer am.rlDBLock.Unlock()
+	requestCount := 1
+	initialTS := time.Now()
+	elem, ok := am.rateLimitDB[ip]
+	if ok && time.Now().Before(elem.initialTS.Add(time.Minute)) {
+		requestCount = elem.requestCount + 1
+		initialTS = elem.initialTS
+	}
+	am.rateLimitDB[ip] = rateLimitSession{
+		requestCount: requestCount,
+		initialTS:    initialTS,
+	}
+}
+
+func (am *AuthManager) ValidatePassword(password string) bool {
+	am.passwordLock.RLock()
+	defer am.passwordLock.Unlock()
+	// FIXME: hashing password
+	if am.password == password {
+		return true
+	}
+	return false
+}
+
+func (am *AuthManager) ValidateSession(id string) error {
+	session, err := am.db.GetAuthSession(id)
+	if err != nil {
+		return err
+	}
+	if time.Now().After(session.Expiry) {
+		am.db.DeleteAuthSession(id)
+		return errors.New("session has expired")
+	}
+	return nil
+}
+
+func (am *AuthManager) CreateSession() (string, error) {
+	id := generateRandomString(AuthSessionCharset, 64)
+	futureDate := time.Now().AddDate(0, 6, 0) // new sessions expire after 6 months
+	return id, am.db.CreateAuthSession(id, futureDate)
+}
+
+// TODO: decide whether to implement these or classify as redundant
+// func (am *AuthManager) DeleteSession(id string) error
+// func (am *AuthManager) ClearSessions() error
+
+func (am *AuthManager) ChangePassword(password string) (err error) {
+	am.passwordLock.Lock()
+	defer am.passwordLock.Unlock()
+	// FIXME: hashing password
+	if err = am.passwordFile.Truncate(0); err != nil {
+		return
+	}
+	if _, err = am.passwordFile.Seek(0, io.SeekStart); err != nil {
+		return
+	}
+	if _, err = io.WriteString(am.passwordFile, password); err != nil {
+		return
+	}
+	return
+}
+
+func generateRandomString(charset string, count int) string {
+	var slug []byte
+	for range count {
+		loc, _ := rand.Int(rand.Reader, big.NewInt(int64(len(SlugCharset))))
+		slug = append(slug, charset[int(loc.Int64())])
+	}
+	return string(slug)
+}
+
 type Domain struct {
 	Domain   string
 	Redirect string
@@ -115,6 +261,10 @@ type Link struct {
 	UsageCount int
 	UsageLimit int
 	Expiry     time.Time
+}
+type AuthSession struct {
+	ID     int
+	Expiry time.Time
 }
 
 type ShortyDB struct{ db *sql.DB }
@@ -161,6 +311,10 @@ func NewShortyDB(filePath string) (*ShortyDB, error) {
 		FOREIGN KEY(domain)
 			REFERENCES Domains (domain)
 			ON DELETE CASCADE
+	) STRICT`)
+	execIfNoErr(`CREATE TABLE IF NOT EXISTS AuthSessions (
+		id TEXT NOT NULL UNIQUE PRIMARY KEY,
+		expiry TEXT NOT NULL
 	) STRICT`)
 
 	if err != nil {
@@ -276,6 +430,37 @@ func (db *ShortyDB) DeleteLink(id int) error {
 	return execMustAffectRows("DELETE FROM Links WHERE id = ?", id)
 }
 
+func (db *ShortyDB) GetAuthSession(id string) (session AuthSession, err error) {
+	row := db.db.QueryRow("SELECT id, expiry FROM AuthSessions WHERE id = ?", id)
+	err = row.Scan(&session.ID, &session.Expiry)
+	return
+}
+
+func (db *ShortyDB) CreateAuthSession(id string, expiry time.Time) error {
+	_, err := db.db.Exec("INSERT INTO AuthSessions (id, expiry) VALUES (?, ?)", id, expiry.Format(time.DateTime))
+	return err
+}
+
+func (db *ShortyDB) DeleteAuthSession(id string) error {
+	return execMustAffectRows("DELETE FROM AuthSessions WHERE id = ?", id)
+}
+
+func (db *ShortyDB) ClearAuthSessions() error {
+	_, err := db.db.Exec("DELETE FROM AuthSessions")
+	return err
+}
+
+func execMustAffectRows(query string, args ...any) error {
+	result, err := db.db.Exec(query, args...)
+	if err != nil {
+		return err
+	}
+	if affected, _ := result.RowsAffected(); affected == 0 {
+		return errors.New("item was not found when editing database")
+	}
+	return nil
+}
+
 func convertDomain(domain string) (string, error) {
 	lowerDomain := strings.ToLower(domain)
 	splitDomain := strings.Split(lowerDomain, ":")
@@ -309,27 +494,6 @@ func isValidLink(link string) error {
 		return fmt.Errorf("not a valid URL: %v", link)
 	}
 	return nil
-}
-
-func execMustAffectRows(query string, args ...any) error {
-	result, err := db.db.Exec(query, args...)
-	if err != nil {
-		return err
-	}
-	if affected, _ := result.RowsAffected(); affected == 0 {
-		return errors.New("item was not found when editing database")
-	}
-	return nil
-}
-
-func generateSlug() string {
-	var slug []byte
-	charset := "abcdefghkmnpqrstuvwxyz"
-	for range 5 {
-		loc, _ := rand.Int(rand.Reader, big.NewInt(int64(len(charset))))
-		slug = append(slug, charset[int(loc.Int64())])
-	}
-	return string(slug)
 }
 
 // pointer to Domain used so that it doesn't have to be declared on each error in this function
@@ -372,7 +536,7 @@ func actionCreateLink(domain, slug, longurl, usagelimit, expiry string) (*Link, 
 	if slug == "" {
 		attempts := 0
 		for {
-			slug = generateSlug()
+			slug = generateRandomString(SlugCharset, 5)
 			if _, err := db.GetLinkByData(domain, slug); err == sql.ErrNoRows {
 				break
 			}
@@ -552,6 +716,7 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	adminPage := &templateAdminData{}
 	var jsonObject any
 
+	// TODO: login(password), logout(), logout-all(), change-password(password)
 	switch action {
 	case "new-domain":
 		var err error
@@ -694,7 +859,7 @@ func handleShortUrl(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if link.UsageCount < link.UsageLimit || link.UsageLimit == 0 {
-		if time.Now().Compare(link.Expiry) == -1 || link.Expiry.IsZero() {
+		if time.Now().Before(link.Expiry) || link.Expiry.IsZero() {
 			err = db.IncrementLinkUsage(link.ID)
 			if err != nil {
 				sendError(err)
@@ -753,6 +918,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	auth, err = NewAuthManager(config.DataDir+"/password.key", db)
+	if err != nil {
+		fmt.Println("Error when setting up authmanager\n", err)
+		os.Exit(1)
+	}
+
 	logfile, err := os.OpenFile(
 		filepath.Join(config.DataDir, "shorty.log"),
 		os.O_WRONLY|os.O_CREATE|os.O_APPEND,
@@ -761,7 +932,7 @@ func main() {
 	if err != nil {
 		// adding a notice of when shorty started to make a "divider" would have no effect, because there is no persistent file to log to
 		logger = slog.New(slog.NewTextHandler(os.Stderr, nil))
-		logger.Warn("Could not make " + config.DataDir + "/shorty.log" + ", only logging to console, error: " + err.Error())
+		logger.Warn("Could not make %v/shorty.log, only logging to console, error: %v", config.DataDir, err)
 	} else {
 		logger = slog.New(slog.NewMultiHandler(
 			slog.NewTextHandler(os.Stderr, nil),

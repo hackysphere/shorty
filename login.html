@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+	<meta name="viewport" content="width=device-width">
+	<title>shorty | login</title>
+	<style>
+		html {
+			text-align: center;
+			align-content: center;
+			height: 100%;
+			font-family: "Inter", "Helvetica", "Arial", sans-serif;
+			background-color: #451204;
+			color: #F2F2F2;
+			font-size: 1.3rem;
+			user-select: none;
+		}
+		form {
+			display: flex;
+			justify-content: center;
+			flex-direction: column;
+			max-width: 50ch;
+			margin: auto;
+			background-color: #692A05;
+			padding: 15px;
+			border: 5px solid #A64308;
+		}
+		input, button {
+			margin: 2px 0px;
+			padding: 5px;
+			font-size: 1rem;
+		}
+		input {
+			color: #F2F2F2;
+			background-color: #383723;
+			border: 2px solid #83837D;
+		}
+		button {
+			color: #F2F2F2;
+			background-color: #088C32;
+			border: none;
+		}
+	</style>
+</head>
+
+<body>
+	<h1>login to shorty</h1>
+	<form method="post">
+		<input name="password" placeholder="password" type="password" required />
+		<button name="action" value="login">login</button>
+	</form>
+</body>
+
+</html>

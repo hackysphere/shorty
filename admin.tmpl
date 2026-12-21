@@ -248,6 +248,21 @@
 	</table>
 	{{end}}
 
+	<h2>account</h2>
+	<div class="formbox">
+		<form method="post" class="flex">
+			<button name="action" value="logout">logout</button>
+			<button name="action" value="logout-all" class="destructive-button">logout everywhere</button>
+		</form>
+	</div>
+	<h3>change password</h3>
+	<div class="formbox">
+		<form method="post" class="flex">
+			<input name="password" placeholder="new password" type="password" required />
+			<button name="action" value="change-password">change password</button>
+		</form>
+	</div>
+
 	<footer>
 		<p><a href="https://github.com/hackysphere/shorty">source code</a></p>
 	</footer>
