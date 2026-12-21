@@ -29,7 +29,8 @@ import (
 
 const jsDateTimeFormat = "2006-01-02T15:04"
 const slugCharset = "abcdefghkmnpqrstuvwxyz"
-const authSessionCharset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+const alphaNumCharset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+const passwordCharset = alphaNumCharset + `~!@#$%^&*_+-=(){}[]<>/\'",.:;`
 
 const rateLimitAuthLimit = 30 // 30 invalid auths per minute per IP
 
@@ -136,12 +137,10 @@ func NewAuthManager(passwordFilePath string, shortyDB *ShortyDB) (*AuthManager, 
 		return nil, err
 	}
 	passwordArr, err := io.ReadAll(pwFile)
-	password := string(passwordArr)
-	// FIXME: error if file is invalid hash?? maybe??? but how to check?
+	password := strings.TrimSpace(string(passwordArr))
 	if len(password) == 0 {
-		// FIXME: generate random password
 		// FIXME: hashing password
-		password = "EXAMPLE"
+		password = generateRandomString(passwordCharset, 16)
 		if _, err := pwFile.Seek(0, io.SeekStart); err != nil {
 			return nil, err
 		}
@@ -160,28 +159,29 @@ func NewAuthManager(passwordFilePath string, shortyDB *ShortyDB) (*AuthManager, 
 	return &authmanager, nil
 }
 
-// returns true if ok, false if over rate limit
+// returns true if ip is over rate limit
 func (am *AuthManager) RateLimitCheck(ip string) bool {
 	am.rlDBLock.RLock()
 	defer am.rlDBLock.RUnlock()
+
 	elem, ok := am.rateLimitDB[ip]
 	if !ok {
-		return true
+		return false
 	}
 	if time.Now().After(elem.initialTS.Add(time.Minute)) {
 		// "deletion" is handled in RateLimitAdd when the request count needs to be updated again
-		// (i just don't want to handle nested locking)
-		return true
+		return false
 	}
 	if elem.requestCount <= rateLimitAuthLimit {
-		return true
+		return false
 	}
-	return false
+	return true
 }
 
-func (am *AuthManager) RateLimitAdd(ip string) {
+func (am *AuthManager) RateLimitIncrement(ip string) {
 	am.rlDBLock.Lock()
 	defer am.rlDBLock.Unlock()
+
 	requestCount := 1
 	initialTS := time.Now()
 	elem, ok := am.rateLimitDB[ip]
@@ -198,6 +198,7 @@ func (am *AuthManager) RateLimitAdd(ip string) {
 func (am *AuthManager) ValidatePassword(password string) bool {
 	am.passwordLock.RLock()
 	defer am.passwordLock.RUnlock()
+
 	// FIXME: hashing password
 	if am.password == password {
 		return true
@@ -218,7 +219,7 @@ func (am *AuthManager) ValidateSession(id string) error {
 }
 
 func (am *AuthManager) CreateSession() (string, error) {
-	id := generateRandomString(authSessionCharset, 64)
+	id := generateRandomString(alphaNumCharset, 64)
 	futureDate := time.Now().AddDate(0, 6, 0) // new sessions expire after 6 months
 	return id, am.db.CreateAuthSession(id, futureDate)
 }
@@ -243,10 +244,12 @@ func (am *AuthManager) ChangePassword(password string) (err error) {
 	return
 }
 
+// This should be secure as it uses rand and rand.Reader, so this should be safe for password generation.
 func generateRandomString(charset string, count int) string {
 	var slug []byte
+	charsetLen := len(slugCharset)
 	for range count {
-		loc, _ := rand.Int(rand.Reader, big.NewInt(int64(len(slugCharset))))
+		loc, _ := rand.Int(rand.Reader, big.NewInt(int64(charsetLen)))
 		slug = append(slug, charset[int(loc.Int64())])
 	}
 	return string(slug)
@@ -266,14 +269,14 @@ type Link struct {
 	Expiry     time.Time
 }
 type AuthSession struct {
-	ID     int
+	ID     string
 	Expiry time.Time
 }
 
 type ShortyDB struct{ db *sql.DB }
 
-// NewShortyDB creates a new DB sqlite database. filePath is the simple path to the database file
-func NewShortyDB(filePath string) (*ShortyDB, error) {
+// NewShortyDB creates a new ShortyDB sqlite database.
+func NewShortyDB(dbPath string) (*ShortyDB, error) {
 	var db *sql.DB
 	var err error
 	var schemaVer int
@@ -283,7 +286,7 @@ func NewShortyDB(filePath string) (*ShortyDB, error) {
 		}
 	}
 
-	db, err = sql.Open("sqlite3", "file:"+filePath+"?_pragma=foreign_keys(true)")
+	db, err = sql.Open("sqlite3", "file:"+dbPath+"?_pragma=foreign_keys(true)")
 	if err != nil {
 		return nil, err
 	}
@@ -509,10 +512,11 @@ func checkIfAuthed(r *http.Request) bool {
 	if len(cookies) == 0 {
 		return false
 	}
-	if err := auth.ValidateSession(cookies[0].Value); err == nil {
-		return true
+	if err := auth.ValidateSession(cookies[0].Value); err != nil {
+		logger.Error(fmt.Sprintf("Error when checking session auth token: %v", err))
+		return false
 	}
-	return false
+	return true
 }
 
 func getClientIP(r *http.Request) string {
@@ -662,6 +666,35 @@ func actionDeleteLink(id string) error {
 	return db.DeleteLink(int(idInt64))
 }
 
+// This action handles setting and removing cookies.
+// It also adds to the ratelimiter if the password is incorrect.
+// It DOES NOT redirect the client, that is out of scope
+//
+// Returns true if login succeeded, or false if it didn't.
+// Errors are not returned as they will not be displayed to the client
+func actionLogin(w http.ResponseWriter, r *http.Request, password string) bool {
+	if ok := auth.ValidatePassword(password); !ok {
+		auth.RateLimitIncrement(getClientIP(r))
+		return false
+	}
+
+	session, err := auth.CreateSession()
+	if err != nil {
+		logger.Error(fmt.Sprintf("Failed to create a session for login: %v", err))
+		return false
+	}
+	// removing cookies is not needed as this *should* override the existing cookie
+	sessionCookie := http.Cookie{
+		Name:     "shorty-auth-session",
+		Value:    session,
+		Expires:  time.Now().AddDate(0, 6, 0),
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	}
+	http.SetCookie(w, &sessionCookie)
+	return true
+}
+
 // Logs the IP of the request with the domain using the template string t.
 // The first %v is replaced with the request host, the second is replaced with the request IP or the X-Forwarded-For header if it exists.
 func logIpAccess(t string, r *http.Request) {
@@ -688,8 +721,7 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 
 	clientIP := getClientIP(r)
 	jsonMode := r.Form.Has("json")
-	ok := auth.RateLimitCheck(clientIP)
-	if !ok {
+	if rateLimited := auth.RateLimitCheck(clientIP); rateLimited {
 		logIpAccess("rate-limited attempt of admin panel access of %v from %v", r)
 		w.WriteHeader(429)
 		if jsonMode {
@@ -699,14 +731,13 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "Too many requests!!!")
 		return
 	}
-	authed := checkIfAuthed(r)
-	if !authed {
-		logIpAccess("unauthed attempt of admin panel access of %v from %v", r)
+	if authed := checkIfAuthed(r); !authed {
+		logIpAccess("unauthed attempt of admin panel GET access of %v from %v", r)
 		w.WriteHeader(401)
 		if jsonMode {
 			// rate limit is only increased for jsonMode because auth is expected for the API
 			// without jsonMode, a user might be trying to access the webui login
-			auth.RateLimitAdd(clientIP)
+			auth.RateLimitIncrement(clientIP)
 			io.WriteString(w, `{"Error": "Unauthenticated"}`)
 			return
 		}
@@ -720,6 +751,7 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// FIXME: log better (GET [action]: log)
 	action = r.Form.Get("action")
 	switch action {
 	case "get-domains":
@@ -753,11 +785,6 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, output)
 }
 
-// TODO: check for rate limit
-// TODO: check for auth
-// TODO: if logging in, delete all cookies and then add the new auth session
-//
-//	if needed, will need to edit handleAdminGet to fix this...
 func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	logIpAccess("got admin action on %v from %v", r)
 
@@ -769,12 +796,36 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	clientIP := getClientIP(r)
+	clientPath := r.URL.EscapedPath()
 	jsonMode := r.Form.Has("json")
 	action := r.Form.Get("action")
 	adminPage := &templateAdminData{}
 	var jsonObject any
 
-	// TODO: login(password), logout(), logout-all(), change-password(password)
+	rateLimited := auth.RateLimitCheck(clientIP)
+	if rateLimited {
+		logIpAccess("rate-limited attempt of admin panel POST access of %v from %v", r)
+		w.WriteHeader(429)
+		if jsonMode {
+			io.WriteString(w, `{"Error": "Too many requests"}`)
+			return
+		}
+		io.WriteString(w, "Too many requests!!!")
+		return
+	}
+
+	if action == "login" {
+		password := r.Form.Get("password")
+		ok := actionLogin(w, r, password)
+		fmt.Println("POST-action-login: ", ok)
+		http.Redirect(w, r, clientPath, 303)
+		return
+	}
+
+	// TODO: logout(), logout-all(), change-password(password)
+	// change-password should logout all sessions as well
+
 	switch action {
 	case "new-domain":
 		var err error
@@ -867,6 +918,7 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// FIXME: log better (POST [action]: log)
 	if adminPage.NoticeError != "" {
 		w.WriteHeader(400)
 		logger.Error(adminPage.NoticeError)
@@ -876,6 +928,8 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	} else if adminPage.NoticeInfo != "" {
 		logger.Info(adminPage.NoticeInfo)
 	}
+
+	// TODO: do not resubmit form if this page is refreshed from the client
 
 	if jsonMode {
 		if adminPage.NoticeError != "" {

@@ -18,7 +18,8 @@ a very lightweight link shortener written in go
 - no javascript!
 
 # quickstart
-**remember to check [how to set this up securely](#auth-and-security)**
+**remember to check [how to set this up securely](#auth-and-security)**  
+run through the steps below for your deployment method, then check the console to see your initial login password (and change it!)
 
 ## with docker
 `docker run -p 7291:7291 -v ./shorty:/app/data ghcr.io/hackysphere/shorty:v1`
@@ -43,11 +44,12 @@ services:
 1. clone the repo: `git clone https://github.com/hackysphere/shorty && cd shorty`
 1. compile the app: `go build .`
 1. start the app: `./shorty`
-1. 
 
 # auth and security
 shorty assumes that you are using a (properly set up) reverse proxy. tls is handled through your reverse proxy and X-Forwarded-For headers are trusted automatically.
 **DO NOT use shorty without a reverse proxy on the public internet!!**
+
+a rate limit of 30 invalid authentications per second per ip is enforced
 
 # config
 config is passed through environment variables
@@ -76,9 +78,9 @@ if you want more functionality, consider checking out [shlink](https://shlink.io
 [chotto-url](https://chhoto.link/) is a link shortener written in rust that is also lightweight
 
 # api
-<!-- TODO: auth -->
 the frontend and api are both accessible from `/admin`; functionality depends on whether the `json` query parameter is set and the type of request (GET or POST)  
 all requests will be `POST /admin?json` with additional query parameters unless specified otherwise  
+all requests will also require HTTP auth with a blank username and your configured password  
 if successful, the status code `200` will be sent and a blank body unless specified otherwise  
 if there was an error, the status code `400` will be sent with the following body:
 ```json
@@ -168,4 +170,3 @@ query parameters:
 ### delete a link
 * `action`: `delete-link`
 * `linkid`: ID of the link
-
