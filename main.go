@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,14 +27,17 @@ import (
 	"golang.org/x/net/idna"
 )
 
-const JSDateTimeFormat = "2006-01-02T15:04"
-const SlugCharset = "abcdefghkmnpqrstuvwxyz"
-const AuthSessionCharset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+const jsDateTimeFormat = "2006-01-02T15:04"
+const slugCharset = "abcdefghkmnpqrstuvwxyz"
+const authSessionCharset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
 
 const rateLimitAuthLimit = 30 // 30 invalid auths per minute per IP
 
 // this is not in the config struct because it is not set by the user
 var shortyVersion = func() string { i, _ := debug.ReadBuildInfo(); return i.Main.Version }()
+
+// arrays and slices cannot be constant in go
+var restrictedSlugs = []string{"admin", "favicon.ico"}
 
 var config = struct {
 	DataDir string
@@ -47,9 +51,8 @@ var db *ShortyDB
 //go:embed 404.html
 var html404 string
 
-// FIXME: temporarily disabling until routes are using this
-// //go:embed login.html
-// var htmlLogin string
+//go:embed login.html
+var htmlLogin string
 
 //go:embed admin.tmpl
 var templateAdminFile string
@@ -160,7 +163,7 @@ func NewAuthManager(passwordFilePath string, shortyDB *ShortyDB) (*AuthManager, 
 // returns true if ok, false if over rate limit
 func (am *AuthManager) RateLimitCheck(ip string) bool {
 	am.rlDBLock.RLock()
-	defer am.rlDBLock.Unlock()
+	defer am.rlDBLock.RUnlock()
 	elem, ok := am.rateLimitDB[ip]
 	if !ok {
 		return true
@@ -194,7 +197,7 @@ func (am *AuthManager) RateLimitAdd(ip string) {
 
 func (am *AuthManager) ValidatePassword(password string) bool {
 	am.passwordLock.RLock()
-	defer am.passwordLock.Unlock()
+	defer am.passwordLock.RUnlock()
 	// FIXME: hashing password
 	if am.password == password {
 		return true
@@ -215,7 +218,7 @@ func (am *AuthManager) ValidateSession(id string) error {
 }
 
 func (am *AuthManager) CreateSession() (string, error) {
-	id := generateRandomString(AuthSessionCharset, 64)
+	id := generateRandomString(authSessionCharset, 64)
 	futureDate := time.Now().AddDate(0, 6, 0) // new sessions expire after 6 months
 	return id, am.db.CreateAuthSession(id, futureDate)
 }
@@ -243,7 +246,7 @@ func (am *AuthManager) ChangePassword(password string) (err error) {
 func generateRandomString(charset string, count int) string {
 	var slug []byte
 	for range count {
-		loc, _ := rand.Int(rand.Reader, big.NewInt(int64(len(SlugCharset))))
+		loc, _ := rand.Int(rand.Reader, big.NewInt(int64(len(slugCharset))))
 		slug = append(slug, charset[int(loc.Int64())])
 	}
 	return string(slug)
@@ -496,6 +499,30 @@ func isValidLink(link string) error {
 	return nil
 }
 
+func checkIfAuthed(r *http.Request) bool {
+	_, password, ok := r.BasicAuth()
+	if ok {
+		return auth.ValidatePassword(password)
+	}
+
+	cookies := r.CookiesNamed("shorty-auth-session")
+	if len(cookies) == 0 {
+		return false
+	}
+	if err := auth.ValidateSession(cookies[0].Value); err == nil {
+		return true
+	}
+	return false
+}
+
+func getClientIP(r *http.Request) string {
+	clientIP := r.RemoteAddr[:strings.LastIndex(r.RemoteAddr, ":")]
+	if r.Header.Get("X-Forwarded-For") != "" {
+		clientIP = r.Header.Get("X-Forwarded-For")
+	}
+	return clientIP
+}
+
 // pointer to Domain used so that it doesn't have to be declared on each error in this function
 func actionCreateDomain(domain, redirect string) (*Domain, error) {
 	formattedDomain, err := convertDomain(domain)
@@ -536,7 +563,7 @@ func actionCreateLink(domain, slug, longurl, usagelimit, expiry string) (*Link, 
 	if slug == "" {
 		attempts := 0
 		for {
-			slug = generateRandomString(SlugCharset, 5)
+			slug = generateRandomString(slugCharset, 5)
 			if _, err := db.GetLinkByData(domain, slug); err == sql.ErrNoRows {
 				break
 			}
@@ -546,8 +573,11 @@ func actionCreateLink(domain, slug, longurl, usagelimit, expiry string) (*Link, 
 			}
 		}
 	} else {
-		if strings.ContainsRune(slug, '/') {
+		if strings.ContainsRune(slug, '/') || strings.ContainsRune(slug, '?') || strings.ContainsRune(slug, '&') {
 			return nil, fmt.Errorf("slug %v contains path elements", slug)
+		}
+		if slices.Contains(restrictedSlugs, slug) {
+			return nil, fmt.Errorf("%v is a restricted slug, please choose another one", slug)
 		}
 		slug = url.PathEscape(slug)
 	}
@@ -570,7 +600,7 @@ func actionCreateLink(domain, slug, longurl, usagelimit, expiry string) (*Link, 
 	}
 
 	if expiry != "" {
-		date, err := time.Parse(JSDateTimeFormat, expiry)
+		date, err := time.Parse(jsDateTimeFormat, expiry)
 		if err != nil {
 			return nil, fmt.Errorf("expiry is not valid: %w", err)
 		}
@@ -592,7 +622,7 @@ func actionUpdateLink(id, expiry, limit string) error {
 	}
 
 	if expiry != "" {
-		expiryTime, err := time.Parse(JSDateTimeFormat, expiry)
+		expiryTime, err := time.Parse(jsDateTimeFormat, expiry)
 		if err != nil {
 			return fmt.Errorf("could not parse new expiry: %w", err)
 		}
@@ -636,11 +666,7 @@ func actionDeleteLink(id string) error {
 // The first %v is replaced with the request host, the second is replaced with the request IP or the X-Forwarded-For header if it exists.
 func logIpAccess(t string, r *http.Request) {
 	if config.LogIp {
-		userIp := r.RemoteAddr
-		if r.Header.Get("X-Forwarded-For") != "" {
-			userIp = r.Header.Get("X-Forwarded-For")
-		}
-		logger.Info(fmt.Sprintf(t, r.Host, userIp))
+		logger.Info(fmt.Sprintf(t, r.Host, getClientIP(r)))
 	}
 }
 
@@ -652,7 +678,6 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, fmt.Sprintf(`{"Error": "%v"}`, err))
 	}
 
-	logIpAccess("accessed admin panel of %v from %v", r)
 	err := r.ParseForm()
 	if err != nil {
 		logger.Error(fmt.Sprintf("Error when parsing admin form: %v", err))
@@ -661,7 +686,35 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	clientIP := getClientIP(r)
 	jsonMode := r.Form.Has("json")
+	ok := auth.RateLimitCheck(clientIP)
+	if !ok {
+		logIpAccess("rate-limited attempt of admin panel access of %v from %v", r)
+		w.WriteHeader(429)
+		if jsonMode {
+			io.WriteString(w, `{"Error": "Too many requests"}`)
+			return
+		}
+		io.WriteString(w, "Too many requests!!!")
+		return
+	}
+	authed := checkIfAuthed(r)
+	if !authed {
+		logIpAccess("unauthed attempt of admin panel access of %v from %v", r)
+		w.WriteHeader(401)
+		if jsonMode {
+			// rate limit is only increased for jsonMode because auth is expected for the API
+			// without jsonMode, a user might be trying to access the webui login
+			auth.RateLimitAdd(clientIP)
+			io.WriteString(w, `{"Error": "Unauthenticated"}`)
+			return
+		}
+		io.WriteString(w, htmlLogin)
+		return
+	}
+	logIpAccess("accessed admin panel of %v from %v", r)
+
 	if !jsonMode {
 		(&templateAdminData{}).WriteTemplate(w)
 		return
@@ -700,6 +753,11 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, output)
 }
 
+// TODO: check for rate limit
+// TODO: check for auth
+// TODO: if logging in, delete all cookies and then add the new auth session
+//
+//	if needed, will need to edit handleAdminGet to fix this...
 func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	logIpAccess("got admin action on %v from %v", r)
 
