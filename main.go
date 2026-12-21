@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	_ "embed"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"html/template"
@@ -331,17 +332,22 @@ func generateSlug() string {
 	return string(slug)
 }
 
-func actionCreateDomain(domain, redirect string) error {
+// pointer to Domain used so that it doesn't have to be declared on each error in this function
+func actionCreateDomain(domain, redirect string) (*Domain, error) {
 	formattedDomain, err := convertDomain(domain)
 	if err != nil {
-		return fmt.Errorf("error when parsing domain: %w", err)
+		return nil, fmt.Errorf("error when parsing domain: %w", err)
 	}
 	if redirect != "" {
 		if err := isValidLink(redirect); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return db.CreateDomain(formattedDomain, redirect)
+	domainObj := Domain{
+		Domain:   formattedDomain,
+		Redirect: redirect,
+	}
+	return &domainObj, db.CreateDomain(formattedDomain, redirect)
 }
 
 func actionSetDomainRedirect(domain, redirect string) error {
@@ -353,7 +359,8 @@ func actionSetDomainRedirect(domain, redirect string) error {
 	return db.SetDomainRedirect(domain, redirect)
 }
 
-func actionCreateLink(domain, slug, longurl, usagelimit, expiry string) error {
+// pointer to Link used so that it doesn't have to be declared on each error in this function
+func actionCreateLink(domain, slug, longurl, usagelimit, expiry string) (*Link, error) {
 	// for this function, it is considered that the domain exists and there is no existing slug
 	// those checks are done in the database method
 	// errors for those will be sent from the database method instead of queries here
@@ -371,29 +378,29 @@ func actionCreateLink(domain, slug, longurl, usagelimit, expiry string) error {
 			}
 			attempts++
 			if attempts > 100_000 {
-				return errors.New("cannot generate random slug, try setting one manually")
+				return nil, errors.New("cannot generate random slug, try setting one manually")
 			}
 		}
 	} else {
 		if strings.ContainsRune(slug, '/') {
-			return fmt.Errorf("slug %v contains path elements", slug)
+			return nil, fmt.Errorf("slug %v contains path elements", slug)
 		}
 		slug = url.PathEscape(slug)
 	}
 	linkObj.Slug = slug
 
 	if err := isValidLink(longurl); err != nil {
-		return fmt.Errorf("invalid link: %w", err)
+		return nil, fmt.Errorf("invalid link: %w", err)
 	}
 	linkObj.LongURL = longurl
 
 	if usagelimit != "" {
 		usageInt64, err := strconv.ParseInt(usagelimit, 10, 64)
 		if err != nil {
-			return fmt.Errorf("could not parse usage limit: %w", err)
+			return nil, fmt.Errorf("could not parse usage limit: %w", err)
 		}
 		if usageInt64 < -1 {
-			return errors.New("usage limit is less than -1")
+			return nil, errors.New("usage limit is less than -1")
 		}
 		linkObj.UsageLimit = int(usageInt64)
 	}
@@ -401,12 +408,12 @@ func actionCreateLink(domain, slug, longurl, usagelimit, expiry string) error {
 	if expiry != "" {
 		date, err := time.Parse(JSDateTimeFormat, expiry)
 		if err != nil {
-			return fmt.Errorf("expiry is not valid: %w", err)
+			return nil, fmt.Errorf("expiry is not valid: %w", err)
 		}
 		linkObj.Expiry = date
 	}
 
-	return db.CreateLink(linkObj)
+	return &linkObj, db.CreateLink(linkObj)
 }
 
 func actionUpdateLink(id, expiry, limit string) error {
@@ -473,9 +480,64 @@ func logIpAccess(t string, r *http.Request) {
 	}
 }
 
+func handleAdminGet(w http.ResponseWriter, r *http.Request) {
+	var action, output string
+	sendError := func(err error) {
+		logger.Error(fmt.Sprintf("Error when handling action %v: %v", action, err))
+		w.WriteHeader(400)
+		io.WriteString(w, fmt.Sprintf(`{"Error": "%v"}`, err))
+	}
+
+	logIpAccess("accessed admin panel of %v from %v", r)
+	err := r.ParseForm()
+	if err != nil {
+		logger.Error(fmt.Sprintf("Error when parsing admin form: %v", err))
+		w.WriteHeader(500)
+		io.WriteString(w, "Internal Server Error!!")
+		return
+	}
+
+	jsonMode := r.Form.Has("json")
+	if !jsonMode {
+		(&templateAdminData{}).WriteTemplate(w)
+		return
+	}
+
+	action = r.Form.Get("action")
+	switch action {
+	case "get-domains":
+		domains, err := db.GetDomains()
+		if err != nil {
+			sendError(err)
+		}
+		outstr, err := json.Marshal(domains)
+		if err != nil {
+			sendError(err)
+		}
+		output = string(outstr)
+	case "get-links":
+		links, err := db.GetLinks()
+		if err != nil {
+			sendError(err)
+		}
+		outstr, err := json.Marshal(links)
+		if err != nil {
+			sendError(err)
+		}
+		output = string(outstr)
+	default:
+		if action == "" {
+			sendError(errors.New("no action given"))
+		} else {
+			sendError(errors.New("invalid action given"))
+		}
+		return
+	}
+	io.WriteString(w, output)
+}
+
 func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	logIpAccess("got admin action on %v from %v", r)
-	adminPage := &templateAdminData{}
 
 	err := r.ParseForm()
 	if err != nil {
@@ -487,11 +549,14 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 
 	jsonMode := r.Form.Has("json")
 	action := r.Form.Get("action")
+	adminPage := &templateAdminData{}
+	var jsonObject any
 
 	switch action {
 	case "new-domain":
+		var err error
 		domain, redirect := r.Form.Get("domain"), r.Form.Get("redirect")
-		err := actionCreateDomain(domain, redirect)
+		jsonObject, err = actionCreateDomain(domain, redirect)
 		if err != nil {
 			adminPage.NoticeError = fmt.Sprintf("Error when adding domain: %v", err)
 			break
@@ -526,13 +591,14 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 
 	case "new-link":
 		var (
+			err        error
 			domain     = r.Form.Get("domain")
 			slug       = r.Form.Get("slug")
 			longurl    = r.Form.Get("url")
 			usagelimit = r.Form.Get("usagelimit")
 			expiry     = r.Form.Get("expiry")
 		)
-		err := actionCreateLink(domain, slug, longurl, usagelimit, expiry)
+		jsonObject, err = actionCreateLink(domain, slug, longurl, usagelimit, expiry)
 		if err != nil {
 			adminPage.NoticeError = fmt.Sprintf("Error when creating link on domain %v: %v", domain, err)
 			break
@@ -589,7 +655,19 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if jsonMode {
-		// FIXME: implement
+		if adminPage.NoticeError != "" {
+			fmt.Fprintf(w, `{"Error": "%v"}`, adminPage.NoticeError)
+			return
+		}
+		if jsonObject != nil {
+			objString, err := json.Marshal(jsonObject)
+			if err != nil {
+				errString := fmt.Sprintf("Failed to create JSON object for action %v (action still succeeded): %v", action, err)
+				logger.Warn(errString)
+				io.WriteString(w, errString)
+			}
+			w.Write(objString)
+		}
 	} else {
 		adminPage.WriteTemplate(w)
 	}
@@ -693,10 +771,7 @@ func main() {
 	logger.Info("started shorty " + shortyVersion)
 	logger.Info(fmt.Sprintf("using config %+v", config))
 
-	http.HandleFunc("GET /admin", func(w http.ResponseWriter, r *http.Request) {
-		(&templateAdminData{}).WriteTemplate(w)
-		logIpAccess("accessed admin panel of %v from %v", r)
-	})
+	http.HandleFunc("GET /admin", handleAdminGet)
 	http.HandleFunc("POST /admin", handleAdminPost)
 	http.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(404)

@@ -12,8 +12,7 @@ a very lightweight link shortener written in go
 - internationalized domains
 - link expiry dates
 - link usage limits
-- link usage tracking
-- single endpoint for admin and api
+- link usage count tracking
 - single go file
 - only two go dependencies
 - no javascript!
@@ -64,10 +63,12 @@ this is meant to be a lightweight and simple link shortener
 this doesn't mean that feature requests are not accepted, so feel free to make an issue
 
 ## can I implement feature xyz?
-open an issue first as I might not add it if it is out of scope
+open an issue first as I might not add it if it is out of scope  
+the code is also written in a way that should be easy to extend if you want to fork this
 
 ## where can I see the IPs of people who accessed a link?
-if SHORTY_LOG_IP is not disabled, it is shown in the logs (and terminal output); it is not shown in the webui or stored anywhere else
+if SHORTY_LOG_IP is not disabled, it is shown in the log (and terminal output); it is not shown in the webui or stored anywhere else  
+this is not a main feature of shorty, and it will not be extended more than it is now
 
 ## why make another link shortener when xyz works fine?
 I wanted a more lightweight shortener than shlink that supported usage limits and SSO "support"
@@ -77,8 +78,95 @@ if you want more functionality, consider checking out [shlink](https://shlink.io
 [chotto-url](https://chhoto.link/) is a link shortener written in rust that is also lightweight
 
 # api
-the frontend and api are both accessible from the admin page of the server `/admin`; functionality depends on the type of request (GET or POST)  
-omitting the `?json` from urls will expect and return data as if it was the webui, which is not documented here
+the frontend and api are both accessible from `/admin`; functionality depends on whether the `json` query parameter is set and the type of request (GET or POST)  
+all requests will be `POST /admin?json` with additional query parameters unless specified otherwise  
+if successful, the status code `200` will be sent and a blank body unless specified otherwise  
+if there was an error, the status code `400` will be sent with the following body:
+```json
+{
+  "Error": "{Error that occured during action execution}"
+}
+```
 
-<!-- TODO: api routes -->
+## objects
+### Domain
+```json
+{
+  "Domain": "example.com",
+  "Redirect": "https://example.org" // this may be blank if there is no redirect set
+}
+```
+
+### Link
+```json
+{
+  "ID": 1,
+  "Domain": "example.com",
+  "Slug": "ABCDE", // this may be any number of characters
+  "LongURL": "https://example.org", // redirect URL for this link
+  "UsageCount": 0, // amount of successful uses of this link since it was created, cases when the link is "disabled" do not count towards this
+  "UsageLimit": 20, // usage limit; -1: disabled, 0: unlimited
+  "Expiry": "2027-01-05T15:03:00Z" // expiry in format YYYY-MM-DDTHH:MM:SSZ, if there is no expiry then 0001-01-01T00:00:00Z will be returned
+}
+```
+
+## methods
+### get all domains
+returns an array of Domain, blank if no domains are set  
+`GET /admin?json`  
+query parameters:
+* `action`: `get-domains`
+
+
+### get all links
+returns an array of Link, blank if no links are set  
+`GET /admin?json`  
+query parameters:
+* `action`: `get-links`
+
+### create a new domain
+returns status code 201 and the Domain that was created  
+query parameters:
+* `action`: `new-domain`
+* `domain`: domain you want to add (unicode is supported, but it will be converted to punycode, so it is better to use punycode for easier calling of other methods)
+* `redirect` (optional): root redirect for the domain (must be a valid URL with a scheme)
+
+### update a domain's redirect
+query parameters:
+* `action`: `update-domain`
+* `domain`: domain you are editing (cannot be in unicode, must be in punycode)
+* `redirect` (optional): root redirect for the domain (must be a valid URL with a scheme), leave blank to remove the redirect
+
+### delete a domain
+this will also delete all associated links  
+query parameters:
+* `action`: `delete-domain`
+* `domain`: domain you are deleting (in punycode)
+
+### create a link
+returns status code 201 and the Link that was created  
+query parameters:
+* `action`: `new-link`
+* `domain`: domain you are adding a link to (in punycode), must have been already created
+* `url`: url that the link should redirect to
+* `slug` (optional): short string after the domain (ex: ABCDE in domain.example/ABCDE), if left blank one will be generated
+* `usagelimit` (optional): usage limit for the link, -1 is disabled, 0 is unlimited
+* `expiry` (optional): expiry of the link in the form `YYYY-MM-DDTHH:MM` (ie: `2006-01-02T15:04`)
+
+### update a link
+at least one of the optional parameters must be specified  
+query parameters:
+* `action`: `update-link`
+* `linkid`: ID of the link, not the slug
+* `expiry` (optional): new expiry for the link in the form `YYYY-MM-DDTHH:MM`
+* `usagelimit` (optional): new usage limit for the link
+
+### remove expiry for a link
+query parameters:
+* `action`: `delete-link-date`
+* `linkid`: ID of the link
+
+### delete a link
+* `action`: `delete-link`
+* `linkid`: ID of the link
 
