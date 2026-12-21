@@ -24,8 +24,11 @@ import (
 	"golang.org/x/net/idna"
 )
 
-// TODO: maybe merge the version with the config struct??
+const JSDateTimeFormat = "2006-01-02T15:04"
+
+// this is not in the config struct because it is not set by the user
 var shortyVersion = func() string { i, _ := debug.ReadBuildInfo(); return i.Main.Version }()
+
 var config = struct {
 	DataDir string
 	LogIp   bool
@@ -205,33 +208,16 @@ func (db *ShortyDB) GetDomain(domain string) (out Domain, err error) {
 	return
 }
 
-func (db *ShortyDB) CreateDomain(d Domain) error {
-	domain, err := convertDomain(d.Domain)
-	if err != nil {
-		return errors.New("invalid domain")
-	}
-
+func (db *ShortyDB) CreateDomain(domain, redirect string) error {
 	// seems to be the easiest/most "standardized" way to check for this?
 	if _, err := db.GetDomain(domain); err != sql.ErrNoRows {
 		return errors.New("domain already exists")
 	}
-
-	if d.Redirect != "" {
-		if err := isValidLink(d.Redirect); err != nil {
-			return err
-		}
-	}
-
-	_, err = db.db.Exec("INSERT INTO Domains (domain, redirect) VALUES (?, ?)", domain, d.Redirect)
+	_, err := db.db.Exec("INSERT INTO Domains (domain, redirect) VALUES (?, ?)", domain, redirect)
 	return err
 }
 
-func (db *ShortyDB) SetDomainRedirect(domain string, redirect string) error {
-	if redirect != "" {
-		if err := isValidLink(redirect); err != nil {
-			return err
-		}
-	}
+func (db *ShortyDB) SetDomainRedirect(domain, redirect string) error {
 	return execMustAffectRows("UPDATE Domains SET redirect = ? WHERE domain = ?", redirect, domain)
 }
 
@@ -251,45 +237,18 @@ func (db *ShortyDB) GetLinkByData(domain string, slug string) (link Link, err er
 	return
 }
 
+// using a struct here because some fields are optional when creating and use zero values (ex: Expiry)
 func (db *ShortyDB) CreateLink(link Link) error {
-	if _, err := db.GetDomain(link.Domain); err != nil {
-		return errors.New("domain not found")
+	if _, err := db.GetDomain(link.Domain); err == sql.ErrNoRows {
+		return fmt.Errorf("domain does not exist: %v", link.Domain)
 	}
-	if err := isValidLink(link.LongURL); err != nil {
-		return errors.New("invalid longurl")
+	if _, err := db.GetLinkByData(link.Domain, link.Slug); err == nil {
+		return fmt.Errorf("slug already exists: %v", link.Slug)
 	}
-	if link.UsageLimit < -1 {
-		return fmt.Errorf("usage limit %v is less than -1", link.UsageLimit)
-	}
-
-	slug := link.Slug
-	if slug == "" {
-		attempts := 0
-		for {
-			slug = generateSlug()
-			if _, err := db.GetLinkByData(link.Domain, slug); err == sql.ErrNoRows {
-				break
-			}
-			attempts++
-			if attempts > 100_000 {
-				return errors.New("cannot generate random slug, try setting one")
-			}
-		}
-	} else {
-		if strings.ContainsRune(slug, '/') {
-			return errors.New("link slug contains path elements")
-		}
-		slug = url.PathEscape(slug)
-	}
-
-	if _, err := db.GetLinkByData(link.Domain, slug); err == nil {
-		return errors.New("short URL already exists")
-	}
-
 	_, err := db.db.Exec(
 		"INSERT INTO Links (domain, slug, longurl, usage_limit, expiry) VALUES (?, ?, ?, ?, ?)",
 		link.Domain,
-		slug,
+		link.Slug,
 		link.LongURL,
 		link.UsageLimit,
 		link.Expiry.Format(time.DateTime),
@@ -320,7 +279,7 @@ func convertDomain(domain string) (string, error) {
 	lowerDomain := strings.ToLower(domain)
 	splitDomain := strings.Split(lowerDomain, ":")
 	if len(splitDomain) < 1 || len(splitDomain) > 2 {
-		return "", errors.New("domain has invalid number of parts")
+		return "", fmt.Errorf("domain has invalid number of parts: %v", len(splitDomain))
 	}
 
 	normalizedDomain, err := idna.Registration.ToASCII(splitDomain[0])
@@ -333,7 +292,7 @@ func convertDomain(domain string) (string, error) {
 			return "", err
 		}
 		if port < 0 || port > 65535 {
-			return "", errors.New("invalid port number")
+			return "", fmt.Errorf("invalid port number: %v", port)
 		}
 		normalizedDomain += ":" + splitDomain[1]
 	}
@@ -346,7 +305,7 @@ func isValidLink(link string) error {
 		return err
 	}
 	if parsed.Host == "" {
-		return errors.New("link is not a valid URL")
+		return fmt.Errorf("not a valid URL: %v", link)
 	}
 	return nil
 }
@@ -357,7 +316,7 @@ func execMustAffectRows(query string, args ...any) error {
 		return err
 	}
 	if affected, _ := result.RowsAffected(); affected == 0 {
-		return errors.New("item was not found")
+		return errors.New("item was not found when editing database")
 	}
 	return nil
 }
@@ -370,6 +329,136 @@ func generateSlug() string {
 		slug = append(slug, charset[int(loc.Int64())])
 	}
 	return string(slug)
+}
+
+func actionCreateDomain(domain, redirect string) error {
+	formattedDomain, err := convertDomain(domain)
+	if err != nil {
+		return fmt.Errorf("error when parsing domain: %w", err)
+	}
+	if redirect != "" {
+		if err := isValidLink(redirect); err != nil {
+			return err
+		}
+	}
+	return db.CreateDomain(formattedDomain, redirect)
+}
+
+func actionSetDomainRedirect(domain, redirect string) error {
+	if redirect != "" {
+		if err := isValidLink(redirect); err != nil {
+			return err
+		}
+	}
+	return db.SetDomainRedirect(domain, redirect)
+}
+
+func actionCreateLink(domain, slug, longurl, usagelimit, expiry string) error {
+	// for this function, it is considered that the domain exists and there is no existing slug
+	// those checks are done in the database method
+	// errors for those will be sent from the database method instead of queries here
+
+	var linkObj Link
+
+	linkObj.Domain = domain
+
+	if slug == "" {
+		attempts := 0
+		for {
+			slug = generateSlug()
+			if _, err := db.GetLinkByData(domain, slug); err == sql.ErrNoRows {
+				break
+			}
+			attempts++
+			if attempts > 100_000 {
+				return errors.New("cannot generate random slug, try setting one manually")
+			}
+		}
+	} else {
+		if strings.ContainsRune(slug, '/') {
+			return fmt.Errorf("slug %v contains path elements", slug)
+		}
+		slug = url.PathEscape(slug)
+	}
+	linkObj.Slug = slug
+
+	if err := isValidLink(longurl); err != nil {
+		return fmt.Errorf("invalid link: %w", err)
+	}
+	linkObj.LongURL = longurl
+
+	if usagelimit != "" {
+		usageInt64, err := strconv.ParseInt(usagelimit, 10, 64)
+		if err != nil {
+			return fmt.Errorf("could not parse usage limit: %w", err)
+		}
+		if usageInt64 < -1 {
+			return errors.New("usage limit is less than -1")
+		}
+		linkObj.UsageLimit = int(usageInt64)
+	}
+
+	if expiry != "" {
+		date, err := time.Parse(JSDateTimeFormat, expiry)
+		if err != nil {
+			return fmt.Errorf("expiry is not valid: %w", err)
+		}
+		linkObj.Expiry = date
+	}
+
+	return db.CreateLink(linkObj)
+}
+
+func actionUpdateLink(id, expiry, limit string) error {
+	idInt64, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return fmt.Errorf("could not parse link id: %w", err)
+	}
+	idInt := int(idInt64)
+
+	if expiry == "" && limit == "" {
+		return fmt.Errorf("nothing to update for link id %v", id)
+	}
+
+	if expiry != "" {
+		expiryTime, err := time.Parse(JSDateTimeFormat, expiry)
+		if err != nil {
+			return fmt.Errorf("could not parse new expiry: %w", err)
+		}
+		err = db.SetLinkExpiry(idInt, expiryTime)
+		if err != nil {
+			return fmt.Errorf("failed to update link expiry: %w", err)
+		}
+	}
+
+	if limit != "" {
+		limitInt64, err := strconv.ParseInt(limit, 10, 64)
+		if err != nil {
+			return fmt.Errorf("could not parse new usage limit: %w", err)
+		}
+		err = db.SetLinkUsageLimit(idInt, int(limitInt64))
+		if err != nil {
+			return fmt.Errorf("failed to update link usage limit: %w", err)
+		}
+	}
+
+	return nil
+}
+
+func actionDeleteLinkDate(id string) error {
+	idInt64, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return fmt.Errorf("could not parse link id: %w", err)
+	}
+	return db.SetLinkExpiry(int(idInt64), time.Time{})
+}
+
+func actionDeleteLink(id string) error {
+	idInt64, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return fmt.Errorf("could not parse link id: %w", err)
+	}
+	return db.DeleteLink(int(idInt64))
 }
 
 // Logs the IP of the request with the domain using the template string t.
@@ -386,7 +475,6 @@ func logIpAccess(t string, r *http.Request) {
 
 func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	// FIXME: most io.WriteString errors are unhandled, so maybe handle them? or don't since you won't be able to write a 500 anyways??
-	// FIXME: most of the validation is happening in the database methods; move validation steps into this function instead
 	// FIXME: some of the error handling in actions here is not very nice to look at/read
 	// FIXME: improve the way errors are printed to console
 	// FIXME: make errors more uniform
@@ -408,9 +496,9 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	switch action {
 	case "new-domain":
 		domain, redirect := r.Form.Get("domain"), r.Form.Get("redirect")
-		err := db.CreateDomain(Domain{Domain: domain, Redirect: redirect})
+		err := actionCreateDomain(domain, redirect)
 		if err != nil {
-			adminPage.NoticeError = fmt.Sprintf("Error when adding domain %v: %v", domain, err)
+			adminPage.NoticeError = fmt.Sprintf("Error when adding domain: %v", err)
 			break
 		}
 		if redirect != "" {
@@ -421,7 +509,7 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 
 	case "update-domain":
 		domain, redirect := r.Form.Get("domain"), r.Form.Get("redirect")
-		err := db.SetDomainRedirect(domain, redirect)
+		err := actionSetDomainRedirect(domain, redirect)
 		if err != nil {
 			adminPage.NoticeError = fmt.Sprintf("Error when changing domain redirect for %v: %v", domain, err)
 			break
@@ -442,109 +530,45 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		adminPage.NoticeInfo = fmt.Sprintf("Deleted domain %v", domain)
 
 	case "new-link":
-		link := Link{
-			Domain:  r.Form.Get("domain"),
-			Slug:    r.Form.Get("slug"),
-			LongURL: r.Form.Get("url"),
-		}
-		expiry := r.Form.Get("expiry")
-		usagelimit := r.Form.Get("usagelimit")
-
-		if usagelimit != "" {
-			usageInt, err := strconv.ParseInt(r.Form.Get("usagelimit"), 10, 64)
-			if err != nil {
-				adminPage.NoticeError = fmt.Sprintf("Error when creating short link on domain %v: invalid usage limit", link.Domain)
-				break
-			}
-			link.UsageLimit = int(usageInt)
-		}
-
-		if expiry != "" {
-			date, err := time.Parse("2006-01-02T15:04", expiry)
-			if err != nil {
-				adminPage.NoticeError = fmt.Sprintf("Error when creating short link on domain %v: invalid date", link.Domain)
-				break
-			}
-			link.Expiry = date
-		}
-
-		err := db.CreateLink(link)
+		var (
+			domain     = r.Form.Get("domain")
+			slug       = r.Form.Get("slug")
+			longurl    = r.Form.Get("url")
+			usagelimit = r.Form.Get("usagelimit")
+			expiry     = r.Form.Get("expiry")
+		)
+		err := actionCreateLink(domain, slug, longurl, usagelimit, expiry)
 		if err != nil {
-			adminPage.NoticeError = fmt.Sprintf("Error when creating short link on domain %v: %v", link.Domain, err)
+			adminPage.NoticeError = fmt.Sprintf("Error when creating link on domain %v: %v", domain, err)
 			break
 		}
-		adminPage.NoticeCreate = fmt.Sprintf("Created short link on domain %v", link.Domain)
+		adminPage.NoticeCreate = fmt.Sprintf("Created link on domain %v", domain)
 
 	case "update-link":
 		var (
-			idStr     = r.Form.Get("linkid")
-			expiryStr = r.Form.Get("expiry")
-			limitStr  = r.Form.Get("usagelimit")
-			expiry    time.Time
-			limit     int64
+			id     = r.Form.Get("linkid")
+			expiry = r.Form.Get("expiry")
+			limit  = r.Form.Get("usagelimit")
 		)
-
-		id, err := strconv.ParseInt(idStr, 10, 64)
+		err := actionUpdateLink(id, expiry, limit)
 		if err != nil {
-			adminPage.NoticeError = "Failed to parse link ID when deleting link expiry"
+			adminPage.NoticeError = fmt.Sprintf("Error when updating link %v: %v", id, err)
 			break
 		}
-
-		if expiryStr == "" && limitStr == "" {
-			adminPage.NoticeError = fmt.Sprintf("No values to update given for link %v", id)
-			break
-		}
-
-		if expiryStr != "" {
-			expiry, err = time.Parse("2006-01-02T15:04", expiryStr)
-			if err != nil {
-				adminPage.NoticeError = fmt.Sprintf("Failed to parse new expiry for link %v: %v", id, err)
-				break
-			}
-			err = db.SetLinkExpiry(int(id), expiry)
-			if err != nil {
-				adminPage.NoticeError = fmt.Sprintf("Failed to update expiry for link %v: %v", id, err)
-				break
-			}
-		}
-		if limitStr != "" {
-			limit, err = strconv.ParseInt(limitStr, 10, 64)
-			if err != nil {
-				adminPage.NoticeError = fmt.Sprintf("Failed to parse new usage limit for link %v: %v", id, err)
-				break
-			}
-			err = db.SetLinkUsageLimit(int(id), int(limit))
-			if err != nil {
-				adminPage.NoticeError = fmt.Sprintf("Failed to update usage limit for link %v: %v", id, err)
-				break
-			}
-		}
-
 		adminPage.NoticeInfo = fmt.Sprintf("Updated link %v", id)
 
 	case "delete-link-date":
-		idString := r.Form.Get("linkid")
-		var expiry time.Time
-		id, err := strconv.ParseInt(idString, 10, 64)
+		id := r.Form.Get("linkid")
+		err := actionDeleteLinkDate(id)
 		if err != nil {
-			adminPage.NoticeError = "Failed to parse link ID when deleting link expiry"
-			break
-		}
-		err = db.SetLinkExpiry(int(id), expiry)
-		if err != nil {
-			adminPage.NoticeError = fmt.Sprintf("Error when deleting link %v expiry: %v", id, err)
+			adminPage.NoticeError = fmt.Sprintf("Error when deleting expiry for link %v: %v", id, err)
 			break
 		}
 		adminPage.NoticeInfo = fmt.Sprintf("Removed expiry for link %v", id)
 
 	case "delete-link":
-		idStr := r.Form.Get("linkid")
-		id, err := strconv.ParseInt(idStr, 10, 64)
-		if err != nil {
-			adminPage.NoticeError = fmt.Sprintf("Error when deleting link %v: linkID is not a number", id)
-			break
-		}
-		err = db.DeleteLink(int(id))
+		id := r.Form.Get("linkid")
+		err := actionDeleteLink(id)
 		if err != nil {
 			adminPage.NoticeError = fmt.Sprintf("Error when deleting link %v: %v", id, err)
 			break
