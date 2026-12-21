@@ -474,11 +474,6 @@ func logIpAccess(t string, r *http.Request) {
 }
 
 func handleAdminPost(w http.ResponseWriter, r *http.Request) {
-	// FIXME: most io.WriteString errors are unhandled, so maybe handle them? or don't since you won't be able to write a 500 anyways??
-	// FIXME: some of the error handling in actions here is not very nice to look at/read
-	// FIXME: improve the way errors are printed to console
-	// FIXME: make errors more uniform
-
 	logIpAccess("got admin action on %v from %v", r)
 	adminPage := &templateAdminData{}
 
@@ -579,19 +574,17 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		if action == "" {
 			adminPage.NoticeError = "No action given!"
 		} else {
-			adminPage.NoticeError = "Invalid action given!"
+			adminPage.NoticeError = fmt.Sprintf("Invalid action given: %v", action)
 		}
 	}
 
 	if adminPage.NoticeError != "" {
 		w.WriteHeader(400)
 		logger.Error(adminPage.NoticeError)
-	}
-	if adminPage.NoticeCreate != "" {
+	} else if adminPage.NoticeCreate != "" {
 		w.WriteHeader(201)
 		logger.Info(adminPage.NoticeCreate)
-	}
-	if adminPage.NoticeInfo != "" {
+	} else if adminPage.NoticeInfo != "" {
 		logger.Info(adminPage.NoticeInfo)
 	}
 
@@ -602,13 +595,12 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// TODO: clean up the error handling in this function
 func handleShortUrl(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
 	sendError := func(err error) {
 		w.WriteHeader(500)
 		io.WriteString(w, "Internal Server Error!!")
-		logger.Error(fmt.Sprintf("Error when accessing link %v: %v", slug, err))
+		logger.Error(fmt.Sprintf("Error when accessing link %v/%v: %v", r.Host, slug, err))
 	}
 
 	logIpAccess("accessed link "+slug+" of %v from %v", r)
