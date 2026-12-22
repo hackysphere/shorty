@@ -2,10 +2,15 @@
 a very lightweight link shortener written in go
 
 * [quickstart](#quickstart)
-* [auth and security](#auth-and-security)
+  * [with docker](#with-docker)
+  * [with docker compose](#with-docker-compose)
+  * [with binary](#with-binary)
+* [security-related notes](#security-related-notes)
 * [config](#config)
 * [faq](#faq)
 * [api](#api)
+  * [objects](#objects)
+  * [methods](#methods)
 
 ## features
 - multiple domains
@@ -14,12 +19,12 @@ a very lightweight link shortener written in go
 - link usage limits
 - link usage count tracking
 - single go file
-- only two go dependencies
+- only three go dependencies (8 including indirect)
 - no javascript!
 
 # quickstart
-**remember to check [how to set this up securely](#auth-and-security)**  
-run through the steps below for your deployment method, then check the console to see your initial login password (and change it!)
+run through the steps below for your deployment method, then check the console to see your initial login password (and change it!)  
+please also read the [notes related to security](#security-related-notes)
 
 ## with docker
 `docker run -p 7291:7291 -v ./shorty:/app/data ghcr.io/hackysphere/shorty:v1`
@@ -45,7 +50,7 @@ services:
 1. compile the app: `go build .`
 1. start the app: `./shorty`
 
-# auth and security
+# security-related notes
 shorty assumes that you are using a (properly set up) reverse proxy. tls is handled through your reverse proxy and X-Forwarded-For headers are trusted automatically.
 **DO NOT use shorty without a reverse proxy on the public internet!!**
 

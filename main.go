@@ -1,3 +1,9 @@
+// TODO:
+// some things todo later:
+// - middleware for IP logging
+// - "middleware" for rate limiting (might need to not be middleware)
+// - port number selection
+
 package main
 
 import (
@@ -23,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/alexedwards/argon2id"
 	_ "github.com/ncruces/go-sqlite3/driver"
 	"golang.org/x/net/idna"
 )
@@ -46,7 +53,7 @@ var config = struct {
 }{"data", true}
 var logger *slog.Logger
 
-var auth *AuthManager
+var auth *authManager
 var db *ShortyDB
 
 //go:embed 404.html
@@ -124,45 +131,59 @@ type rateLimitSession struct {
 
 var ErrAuthSessionExpired = errors.New("session has expired")
 
-type AuthManager struct {
-	passwordFile *os.File
-	passwordLock sync.RWMutex
-	password     string // NOTE: also lock passwordLock when using
-	db           *ShortyDB
-	rateLimitDB  map[string]rateLimitSession
-	rlDBLock     sync.RWMutex
+type authManager struct {
+	hashFile    *os.File
+	hash        string
+	hashLock    sync.RWMutex // to be locked when accessing hashFile or hash
+	db          *ShortyDB
+	rateLimitDB map[string]rateLimitSession
+	rlDBLock    sync.RWMutex // to be locked when accessing rateLimitDB
 }
 
-func NewAuthManager(passwordFilePath string, shortyDB *ShortyDB) (*AuthManager, error) {
-	pwFile, err := os.OpenFile(passwordFilePath, os.O_CREATE|os.O_RDWR, 0644)
+func NewAuthManager(hashFilePath string, shortyDB *ShortyDB) (*authManager, error) {
+	hashFile, err := os.OpenFile(hashFilePath, os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
 		return nil, err
 	}
-	passwordArr, err := io.ReadAll(pwFile)
-	password := strings.TrimSpace(string(passwordArr))
-	if len(password) == 0 {
-		// FIXME: hashing password
-		password = generateRandomString(passwordCharset, 16)
-		if _, err := pwFile.Seek(0, io.SeekStart); err != nil {
-			return nil, err
-		}
-		if _, err := io.WriteString(pwFile, password); err != nil {
-			return nil, err
-		}
-		fmt.Printf("Generated initial password: %v\nMake sure to change it!!!\n", password)
+
+	hashBytes, err := io.ReadAll(hashFile)
+	if err != nil {
+		return nil, err
 	}
 
-	authmanager := AuthManager{
-		passwordFile: pwFile,
-		password:     password,
-		db:           shortyDB,
-		rateLimitDB:  make(map[string]rateLimitSession),
+	hash := strings.TrimSpace(string(hashBytes))
+	if len(hash) == 0 {
+		randomPassword := generateRandomString(passwordCharset, 16)
+		newHash, err := argon2id.CreateHash(randomPassword, argon2id.DefaultParams)
+		if err != nil {
+			return nil, err
+		}
+
+		if _, err := hashFile.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
+		if _, err := io.WriteString(hashFile, newHash); err != nil {
+			return nil, err
+		}
+		hash = newHash
+		fmt.Printf("Generated initial password: %v\nMake sure to change it!!!\n", randomPassword)
+	} else {
+		if _, _, _, err := argon2id.DecodeHash(hash); err != nil {
+			return nil, err
+		}
+	}
+
+	authmanager := authManager{
+		hashFile:    hashFile,
+		hash:        hash,
+		db:          shortyDB,
+		rateLimitDB: make(map[string]rateLimitSession),
 	}
 	return &authmanager, nil
 }
 
 // returns true if ip is over rate limit
-func (am *AuthManager) RateLimitCheck(ip string) bool {
+func (am *authManager) RateLimitCheck(ip string) bool {
 	am.rlDBLock.RLock()
 	defer am.rlDBLock.RUnlock()
 
@@ -180,7 +201,7 @@ func (am *AuthManager) RateLimitCheck(ip string) bool {
 	return true
 }
 
-func (am *AuthManager) RateLimitIncrement(ip string) {
+func (am *authManager) RateLimitIncrement(ip string) {
 	am.rlDBLock.Lock()
 	defer am.rlDBLock.Unlock()
 
@@ -197,18 +218,19 @@ func (am *AuthManager) RateLimitIncrement(ip string) {
 	}
 }
 
-func (am *AuthManager) ValidatePassword(password string) bool {
-	am.passwordLock.RLock()
-	defer am.passwordLock.RUnlock()
+func (am *authManager) ValidatePassword(password string) bool {
+	am.hashLock.RLock()
+	defer am.hashLock.RUnlock()
 
-	// FIXME: hashing password
-	if am.password == password {
-		return true
+	ok, err := argon2id.ComparePasswordAndHash(password, am.hash)
+	if err != nil {
+		logger.Error(fmt.Sprintf("Could not validate password: %v", err))
+		return false
 	}
-	return false
+	return ok
 }
 
-func (am *AuthManager) ValidateSession(id string) error {
+func (am *authManager) ValidateSession(id string) error {
 	session, err := am.db.GetAuthSession(id)
 	if err != nil {
 		return err
@@ -220,7 +242,7 @@ func (am *AuthManager) ValidateSession(id string) error {
 	return nil
 }
 
-func (am *AuthManager) CreateSession() (string, error) {
+func (am *authManager) CreateSession() (string, error) {
 	id := generateRandomString(alphaNumCharset, 64)
 	futureDate := time.Now().AddDate(0, 6, 0) // new sessions expire after 6 months
 	return id, am.db.CreateAuthSession(id, futureDate)
@@ -229,31 +251,36 @@ func (am *AuthManager) CreateSession() (string, error) {
 // this function exists only for consistency with auth operations.
 // THIS MAY BE REMOVED LATER WITHOUT A CHANGE IN A MAJOR VERSION!
 // DO NOT USE PUBLICLY
-func (am *AuthManager) DeleteSession(id string) error {
+func (am *authManager) DeleteSession(id string) error {
 	return am.db.DeleteAuthSession(id)
 }
 
 // this function exists only for consistency with auth operations.
 // THIS MAY BE REMOVED LATER WITHOUT A CHANGE IN A MAJOR VERSION!
 // DO NOT USE PUBLICLY
-func (am *AuthManager) ClearSessions() error {
+func (am *authManager) ClearSessions() error {
 	return am.db.ClearAuthSessions()
 }
 
-func (am *AuthManager) ChangePassword(password string) (err error) {
-	am.passwordLock.Lock()
-	defer am.passwordLock.Unlock()
-	// FIXME: hashing password
-	if err = am.passwordFile.Truncate(0); err != nil {
-		return
+func (am *authManager) ChangePassword(password string) error {
+	am.hashLock.Lock()
+	defer am.hashLock.Unlock()
+
+	hash, err := argon2id.CreateHash(password, argon2id.DefaultParams)
+	if err != nil {
+		return err
 	}
-	if _, err = am.passwordFile.Seek(0, io.SeekStart); err != nil {
-		return
+	if err := am.hashFile.Truncate(0); err != nil {
+		return err
 	}
-	if _, err = io.WriteString(am.passwordFile, password); err != nil {
-		return
+	if _, err := am.hashFile.Seek(0, io.SeekStart); err != nil {
+		return err
 	}
-	return
+	if _, err := io.WriteString(am.hashFile, hash); err != nil {
+		return err
+	}
+	am.hash = hash
+	return nil
 }
 
 // This should be secure as it uses rand and rand.Reader, so this should be safe for password generation.
@@ -1118,6 +1145,10 @@ func main() {
 	}
 
 	auth, err = NewAuthManager(config.DataDir+"/password.key", db)
+	if err == argon2id.ErrIncompatibleVersion || err == argon2id.ErrIncompatibleVariant || err == argon2id.ErrInvalidHash {
+		fmt.Printf("Error when setting up authmanager\nThe password hash could not be read, you may have to delete %v/password.key\nError: %v\n", config.DataDir, err)
+		os.Exit(1)
+	}
 	if err != nil {
 		fmt.Println("Error when setting up authmanager\n", err)
 		os.Exit(1)
