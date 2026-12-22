@@ -38,6 +38,7 @@ services:
     environment:
         # SHORTY_DATA_DIR: ./data/
         # SHORTY_LOG_IP: 1
+        # SHORTY_PORT: 7291
     ports:
       - 7291:7291
     volumes:
@@ -61,6 +62,8 @@ config is passed through environment variables
 * `SHORTY_DATA_DIR`: path to directory to store log files and database (default `./data`)
 * `SHORTY_LOG_IP`: whether to log IPs in log files/output (default `1` (true))
   * to disable all identifiable tracking, turn this setting off
+* `SHORTY_PORT`: port to run shorty on
+  * this will not change the port that docker will expose
 
 # faq
 ## why is feature xyz not implemented?

@@ -2,7 +2,6 @@
 // some things todo later:
 // - middleware for IP logging
 // - "middleware" for rate limiting (might need to not be middleware)
-// - port number selection
 
 package main
 
@@ -50,7 +49,8 @@ var restrictedSlugs = []string{"admin", "favicon.ico"}
 var config = struct {
 	DataDir string
 	LogIp   bool
-}{"data", true}
+	Port    int
+}{"data", true, 7291}
 var logger *slog.Logger
 
 var auth *authManager
@@ -1124,10 +1124,21 @@ func main() {
 	}
 	if val, ok := os.LookupEnv("SHORTY_LOG_IP"); ok {
 		iplog, err := strconv.ParseBool(val)
-		if err == nil {
-			fmt.Println("WARN: environment variable SHORTY_LOG_IP was not able to be parsed, assuming it is set to true")
+		if err != nil {
+			fmt.Printf("WARN: environment variable SHORTY_LOG_IP was not able to be parsed, assuming it is set to true\nerror: %v\n", err)
 		} else {
 			config.LogIp = iplog
+		}
+	}
+	if val, ok := os.LookupEnv("SHORTY_PORT"); ok {
+		portInt64, err := strconv.ParseInt(val, 10, 64)
+		if err != nil {
+			fmt.Printf("WARN: environment variable SHORTY_PORT was not able to be parsed, assuming it is set to 7291\nerror: %v\n", err)
+		} else if portInt64 < 1 || portInt64 > 65535 {
+			fmt.Println("Error when using SHORTY_PORT: port is not a valid port number")
+			os.Exit(1)
+		} else {
+			config.Port = int(portInt64)
 		}
 	}
 
@@ -1185,5 +1196,5 @@ func main() {
 		io.WriteString(w, html404)
 		logIpAccess("accessed invalid path of %v from %v", r)
 	})
-	logger.Error(fmt.Sprint(http.ListenAndServe(":7291", nil)))
+	logger.Error(fmt.Sprint(http.ListenAndServe(fmt.Sprintf(":%v", config.Port), nil)))
 }
