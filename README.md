@@ -73,6 +73,17 @@ this is not a main feature of shorty, and it will not be extended more than it i
 ## why make another link shortener when xyz works fine?
 I wanted a more lightweight shortener than shlink that supported usage limits and SSO "support"
 
+## is there a cli for this?
+there is no cli for this because the api is meant to be simple and easy to use through something like curl  
+if there is enough demand I might make one
+
+## why a single file?
+the goal is to make the code readable and simple enough so that it can all be in one file  
+if it gets too complex or more features need to be added I will reconsider  
+
+## why are structs like ShortyDB exported?
+in case you want to change the database manually, some structs are exported
+
 ## alternatives?
 if you want more functionality, consider checking out [shlink](https://shlink.io/)  
 [chotto-url](https://chhoto.link/) is a link shortener written in rust that is also lightweight

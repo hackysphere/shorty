@@ -122,6 +122,8 @@ type rateLimitSession struct {
 	initialTS    time.Time
 }
 
+var ErrAuthSessionExpired = errors.New("session has expired")
+
 type AuthManager struct {
 	passwordFile *os.File
 	passwordLock sync.RWMutex
@@ -213,7 +215,7 @@ func (am *AuthManager) ValidateSession(id string) error {
 	}
 	if time.Now().After(session.Expiry) {
 		am.db.DeleteAuthSession(id)
-		return errors.New("session has expired")
+		return ErrAuthSessionExpired
 	}
 	return nil
 }
@@ -224,9 +226,19 @@ func (am *AuthManager) CreateSession() (string, error) {
 	return id, am.db.CreateAuthSession(id, futureDate)
 }
 
-// TODO: decide whether to implement these or classify as redundant
-// func (am *AuthManager) DeleteSession(id string) error
-// func (am *AuthManager) ClearSessions() error
+// this function exists only for consistency with auth operations.
+// THIS MAY BE REMOVED LATER WITHOUT A CHANGE IN A MAJOR VERSION!
+// DO NOT USE PUBLICLY
+func (am *AuthManager) DeleteSession(id string) error {
+	return am.db.DeleteAuthSession(id)
+}
+
+// this function exists only for consistency with auth operations.
+// THIS MAY BE REMOVED LATER WITHOUT A CHANGE IN A MAJOR VERSION!
+// DO NOT USE PUBLICLY
+func (am *AuthManager) ClearSessions() error {
+	return am.db.ClearAuthSessions()
+}
 
 func (am *AuthManager) ChangePassword(password string) (err error) {
 	am.passwordLock.Lock()
@@ -502,7 +514,22 @@ func isValidLink(link string) error {
 	return nil
 }
 
-func checkIfAuthed(r *http.Request) bool {
+// returns true if client was rate limited.
+// this function also handles sending the client a response
+func rateLimitHandle(w http.ResponseWriter, clientIP string, jsonMode bool) bool {
+	if auth.RateLimitCheck(clientIP) {
+		w.WriteHeader(429)
+		if jsonMode {
+			io.WriteString(w, `{"Error": "Too many requests"}`)
+			return true
+		}
+		io.WriteString(w, "Too many requests!!!")
+		return true
+	}
+	return false
+}
+
+func checkIfAuthed(w http.ResponseWriter, r *http.Request) bool {
 	_, password, ok := r.BasicAuth()
 	if ok {
 		return auth.ValidatePassword(password)
@@ -512,7 +539,22 @@ func checkIfAuthed(r *http.Request) bool {
 	if len(cookies) == 0 {
 		return false
 	}
-	if err := auth.ValidateSession(cookies[0].Value); err != nil {
+	session := cookies[0].Value
+	if len(session) == 0 {
+		return false
+	}
+
+	err := auth.ValidateSession(cookies[0].Value)
+	if err == ErrAuthSessionExpired || err == sql.ErrNoRows {
+		expiredCookie := http.Cookie{
+			Name:    "shorty-auth-session",
+			Expires: time.Time{},
+			MaxAge:  -1,
+		}
+		http.SetCookie(w, &expiredCookie)
+		return false
+	}
+	if err != nil {
 		logger.Error(fmt.Sprintf("Error when checking session auth token: %v", err))
 		return false
 	}
@@ -674,7 +716,7 @@ func actionDeleteLink(id string) error {
 // Returns true if login succeeded, or false if it didn't.
 // Errors are not returned as they will not be displayed to the client
 func actionLogin(w http.ResponseWriter, r *http.Request, password string) bool {
-	if ok := auth.ValidatePassword(password); !ok {
+	if !auth.ValidatePassword(password) {
 		auth.RateLimitIncrement(getClientIP(r))
 		return false
 	}
@@ -706,13 +748,11 @@ func logIpAccess(t string, r *http.Request) {
 
 func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 	var action, output string
-	sendError := func(err error) {
+	sendJSONError := func(err error) {
 		logger.Error(fmt.Sprintf("Error when handling GET action %v: %v", action, err))
 		w.WriteHeader(400)
 		io.WriteString(w, fmt.Sprintf(`{"Error": "%v"}`, err))
 	}
-
-	logIpAccess("GET accessed admin panel of %v from %v", r)
 
 	err := r.ParseForm()
 	if err != nil {
@@ -722,21 +762,16 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// only logging with logIpAccess because these logs have no use without the IP used
 	clientIP := getClientIP(r)
 	jsonMode := r.Form.Has("json")
-	if rateLimited := auth.RateLimitCheck(clientIP); rateLimited {
+
+	// only logging with logIpAccess because these logs have no use without the IP used
+	if rateLimitHandle(w, clientIP, jsonMode) {
 		logIpAccess("rate-limited attempt of admin panel GET access of %v from %v", r)
-		w.WriteHeader(429)
-		if jsonMode {
-			io.WriteString(w, `{"Error": "Too many requests"}`)
-			return
-		}
-		io.WriteString(w, "Too many requests!!!")
 		return
 	}
 	// same log reasoning as above
-	if authed := checkIfAuthed(r); !authed {
+	if !checkIfAuthed(w, r) {
 		logIpAccess("unauthed attempt of admin panel GET access of %v from %v", r)
 		w.WriteHeader(401)
 		if jsonMode {
@@ -750,6 +785,8 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	logIpAccess("GET accessed admin panel of %v from %v", r)
+
 	if !jsonMode {
 		(&templateAdminData{}).WriteTemplate(w)
 		return
@@ -760,28 +797,28 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 	case "get-domains":
 		domains, err := db.GetDomains()
 		if err != nil {
-			sendError(err)
+			sendJSONError(err)
 		}
 		outstr, err := json.Marshal(domains)
 		if err != nil {
-			sendError(err)
+			sendJSONError(err)
 		}
 		output = string(outstr)
 	case "get-links":
 		links, err := db.GetLinks()
 		if err != nil {
-			sendError(err)
+			sendJSONError(err)
 		}
 		outstr, err := json.Marshal(links)
 		if err != nil {
-			sendError(err)
+			sendJSONError(err)
 		}
 		output = string(outstr)
 	default:
 		if action == "" {
-			sendError(errors.New("no action given"))
+			sendJSONError(errors.New("no action given"))
 		} else {
-			sendError(errors.New("invalid action given"))
+			sendJSONError(errors.New("invalid action given"))
 		}
 		return
 	}
@@ -790,8 +827,6 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleAdminPost(w http.ResponseWriter, r *http.Request) {
-	logIpAccess("got admin POST action on %v from %v", r)
-
 	err := r.ParseForm()
 	if err != nil {
 		logger.Error(fmt.Sprintf("Error when parsing admin POST form: %v", err))
@@ -805,29 +840,23 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	jsonMode := r.Form.Has("json")
 	action := r.Form.Get("action")
 	adminPage := &templateAdminData{}
+	logoutClient := false
 	var jsonObject any
 
 	// only logging with logIpAccess because these logs have no use without the IP used
 	// (see handleAdminGet)
-	rateLimited := auth.RateLimitCheck(clientIP)
-	if rateLimited {
+	if rateLimitHandle(w, clientIP, jsonMode) {
 		logIpAccess("rate-limited attempt of admin panel POST access of %v from %v", r)
-		w.WriteHeader(429)
-		if jsonMode {
-			io.WriteString(w, `{"Error": "Too many requests"}`)
-			return
-		}
-		io.WriteString(w, "Too many requests!!!")
 		return
 	}
 
 	// same log reasoning as for rate limit check
 	if action == "login" {
 		password := r.Form.Get("password")
-		if ok := actionLogin(w, r, password); !ok {
-			logIpAccess("failed to login on %v from %v", r)
-		} else {
+		if actionLogin(w, r, password) {
 			logIpAccess("successfully logged in on %v from %v", r)
+		} else {
+			logIpAccess("failed to login on %v from %v", r)
 		}
 		// redirecting to admin panel/login without form resubmission enabled
 		// this is okay here because there will be no notices for the user
@@ -835,10 +864,52 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// TODO: logout(), logout-all(), change-password(password)
-	// change-password should logout all sessions as well
+	// same log reasoning as for rate limit check
+	if !checkIfAuthed(w, r) {
+		logIpAccess("unauthed attempt of admin panel POST access of %v from %v", r)
+		auth.RateLimitIncrement(clientIP)
+		if jsonMode {
+			w.WriteHeader(401)
+			io.WriteString(w, `{"Error": "Unauthenticated"}`)
+			return
+		}
+		// redirecting instead of 401 so that form cannot be resubmitted
+		http.Redirect(w, r, clientPath, 303)
+		return
+	}
+
+	logIpAccess("got admin POST action on %v from %v", r)
 
 	switch action {
+	case "change-password":
+		password := r.Form.Get("password")
+		err := auth.ChangePassword(password)
+		if err != nil {
+			adminPage.NoticeError = fmt.Sprintf("Error when changing password: %v", err)
+			break
+		}
+		logger.Info("Changed password for login")
+		fallthrough
+
+	case "logout-all":
+		err := auth.ClearSessions()
+		if err != nil {
+			adminPage.NoticeError = fmt.Sprintf("Error when logging out all sessions: %v", err)
+			break
+		}
+		logger.Info("Logged out all sessions")
+		logoutClient = true
+
+	case "logout":
+		id := r.CookiesNamed("shorty-auth-session")[0].Value
+		err := auth.DeleteSession(id)
+		if err != nil {
+			adminPage.NoticeError = fmt.Sprintf("Error when logging out: %v", err)
+			break
+		}
+		logger.Info(fmt.Sprintf("Logged out session %v", id))
+		logoutClient = true
+
 	case "new-domain":
 		var err error
 		domain, redirect := r.Form.Get("domain"), r.Form.Get("redirect")
@@ -861,7 +932,7 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		if redirect != "" {
-			adminPage.NoticeInfo = fmt.Sprintf("Updated domain redirect for %v: %v", domain, redirect)
+			adminPage.NoticeInfo = fmt.Sprintf("Updated domain redirect for %v to %v", domain, redirect)
 		} else {
 			adminPage.NoticeInfo = fmt.Sprintf("Removed redirect for domain %v", domain)
 		}
@@ -930,6 +1001,12 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if logoutClient {
+		// cookie deletion is handled on next GET request
+		http.Redirect(w, r, clientPath, 303)
+		return
+	}
+
 	if adminPage.NoticeError != "" {
 		w.WriteHeader(400)
 		logger.Error(fmt.Sprintf("POST admin action %v: %v", action, adminPage.NoticeError))
@@ -983,8 +1060,7 @@ func handleShortUrl(w http.ResponseWriter, r *http.Request) {
 
 	if link.UsageCount < link.UsageLimit || link.UsageLimit == 0 {
 		if time.Now().Before(link.Expiry) || link.Expiry.IsZero() {
-			err = db.IncrementLinkUsage(link.ID)
-			if err != nil {
+			if err := db.IncrementLinkUsage(link.ID); err != nil {
 				sendError(err)
 				return
 			}
@@ -1016,8 +1092,8 @@ func handleRootPath(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
-	if dirpath, ok := os.LookupEnv("SHORTY_DATA_DIR"); ok {
-		config.DataDir = filepath.Clean(dirpath)
+	if val, ok := os.LookupEnv("SHORTY_DATA_DIR"); ok {
+		config.DataDir = filepath.Clean(val)
 	}
 	if val, ok := os.LookupEnv("SHORTY_LOG_IP"); ok {
 		iplog, err := strconv.ParseBool(val)
