@@ -2,14 +2,17 @@
 // some things todo later:
 // - middleware for IP logging
 // - "middleware" for rate limiting (might need to not be middleware)
+// - middleware to add CORS and CSP
 
 package main
 
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	_ "embed"
+	"encoding/base64"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -27,6 +30,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"uuid"
 
 	"github.com/alexedwards/argon2id"
 	_ "github.com/ncruces/go-sqlite3/driver"
@@ -35,8 +39,7 @@ import (
 
 const jsDateTimeFormat = "2006-01-02T15:04"
 const slugCharset = "abcdefghkmnpqrstuvwxyz"
-const alphaNumCharset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
-const passwordCharset = alphaNumCharset + `~!@#$%^&*_+-=(){}[]<>/\'",.:;`
+const passwordCharset = `abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890~!@#$%^&*_+-=(){}[]<>/\'",.:;`
 
 const rateLimitAuthLimit = 30 // 30 invalid auths per minute per IP
 
@@ -124,12 +127,12 @@ func (d *templateAdminData) WriteTemplate(w http.ResponseWriter) {
 	}
 }
 
+var ErrAuthSessionExpired = errors.New("session has expired")
+
 type rateLimitSession struct {
 	requestCount int
 	initialTS    time.Time
 }
-
-var ErrAuthSessionExpired = errors.New("session has expired")
 
 type authManager struct {
 	hashFile    *os.File
@@ -173,13 +176,16 @@ func NewAuthManager(hashFilePath string, shortyDB *ShortyDB) (*authManager, erro
 		}
 	}
 
-	authmanager := authManager{
+	am := authManager{
 		hashFile:    hashFile,
 		hash:        hash,
 		db:          shortyDB,
 		rateLimitDB: make(map[string]rateLimitSession),
 	}
-	return &authmanager, nil
+	if err := am.PruneSessions(); err != nil {
+		return nil, err
+	}
+	return &am, nil
 }
 
 // returns true if ip is over rate limit
@@ -195,7 +201,7 @@ func (am *authManager) RateLimitCheck(ip string) bool {
 		// "deletion" is handled in RateLimitAdd when the request count needs to be updated again
 		return false
 	}
-	if elem.requestCount <= rateLimitAuthLimit {
+	if elem.requestCount < rateLimitAuthLimit {
 		return false
 	}
 	return true
@@ -231,7 +237,9 @@ func (am *authManager) ValidatePassword(password string) bool {
 }
 
 func (am *authManager) ValidateSession(id string) error {
-	session, err := am.db.GetAuthSession(id)
+	hashedID := sha256.Sum256([]byte(id))
+	b64ID := base64.StdEncoding.EncodeToString(hashedID[:])
+	session, err := am.db.GetAuthSession(b64ID)
 	if err != nil {
 		return err
 	}
@@ -243,9 +251,11 @@ func (am *authManager) ValidateSession(id string) error {
 }
 
 func (am *authManager) CreateSession() (string, error) {
-	id := generateRandomString(alphaNumCharset, 64)
+	session := uuid.New().String()
+	hashedSession := sha256.Sum256([]byte(session))
+	b64Session := base64.StdEncoding.EncodeToString(hashedSession[:])
 	futureDate := time.Now().AddDate(0, 6, 0) // new sessions expire after 6 months
-	return id, am.db.CreateAuthSession(id, futureDate)
+	return session, am.db.CreateAuthSession(b64Session, futureDate)
 }
 
 // this function exists only for consistency with auth operations.
@@ -260,6 +270,22 @@ func (am *authManager) DeleteSession(id string) error {
 // DO NOT USE PUBLICLY
 func (am *authManager) ClearSessions() error {
 	return am.db.ClearAuthSessions()
+}
+
+func (am *authManager) PruneSessions() error {
+	timeNow := time.Now()
+	sessions, err := am.db.GetAuthSessions()
+	if err != nil {
+		return err
+	}
+	for _, v := range sessions {
+		if timeNow.After(v.Expiry) {
+			if err := am.db.DeleteAuthSession(v.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (am *authManager) ChangePassword(password string) error {
@@ -286,7 +312,7 @@ func (am *authManager) ChangePassword(password string) error {
 // This should be secure as it uses rand and rand.Reader, so this should be safe for password generation.
 func generateRandomString(charset string, count int) string {
 	var slug []byte
-	charsetLen := len(slugCharset)
+	charsetLen := len(charset)
 	for range count {
 		loc, _ := rand.Int(rand.Reader, big.NewInt(int64(charsetLen)))
 		slug = append(slug, charset[int(loc.Int64())])
@@ -368,7 +394,7 @@ func NewShortyDB(dbPath string) (*ShortyDB, error) {
 	return &ShortyDB{db}, nil
 }
 
-func (db *ShortyDB) GetDomains() (result []Domain, err error) {
+func (db *ShortyDB) GetDomains() (domains []Domain, err error) {
 	rows, err := db.db.Query("SELECT domain, redirect FROM Domains")
 	if err != nil {
 		return
@@ -379,13 +405,13 @@ func (db *ShortyDB) GetDomains() (result []Domain, err error) {
 		if err = rows.Scan(&row.Domain, &row.Redirect); err != nil {
 			return
 		}
-		result = append(result, row)
+		domains = append(domains, row)
 	}
 	err = rows.Err()
 	return
 }
 
-func (db *ShortyDB) GetLinks() (result []Link, err error) {
+func (db *ShortyDB) GetLinks() (links []Link, err error) {
 	rows, err := db.db.Query("SELECT id, domain, slug, longurl, usage_count, usage_limit, expiry FROM Links")
 	if err != nil {
 		return
@@ -396,7 +422,7 @@ func (db *ShortyDB) GetLinks() (result []Link, err error) {
 		if err = rows.Scan(&row.ID, &row.Domain, &row.Slug, &row.LongURL, &row.UsageCount, &row.UsageLimit, &row.Expiry); err != nil {
 			return
 		}
-		result = append(result, row)
+		links = append(links, row)
 	}
 	err = rows.Err()
 	return
@@ -473,6 +499,23 @@ func (db *ShortyDB) SetLinkUsageLimit(id int, limit int) error {
 
 func (db *ShortyDB) DeleteLink(id int) error {
 	return execMustAffectRows("DELETE FROM Links WHERE id = ?", id)
+}
+
+func (db *ShortyDB) GetAuthSessions() (sessions []AuthSession, err error) {
+	rows, err := db.db.Query("SELECT id, expiry FROM AuthSessions")
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		row := AuthSession{}
+		if err = rows.Scan(&row.ID, &row.Expiry); err != nil {
+			return
+		}
+		sessions = append(sessions, row)
+	}
+	err = rows.Err()
+	return
 }
 
 func (db *ShortyDB) GetAuthSession(id string) (session AuthSession, err error) {
@@ -776,9 +819,16 @@ func logIpAccess(t string, r *http.Request) {
 func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 	var action, output string
 	sendJSONError := func(err error) {
+		jsonErr, marshalErr := json.Marshal(err) // needs to be escaped, otherwise the error might make the JSON response not valid
+		if marshalErr != nil {
+			logger.Error(fmt.Sprintf("Error when marshalling JSON string: %v", marshalErr))
+			w.WriteHeader(500)
+			io.WriteString(w, "Internal Server Error!!")
+			return
+		}
 		logger.Error(fmt.Sprintf("Error when handling GET action %v: %v", action, err))
 		w.WriteHeader(400)
-		io.WriteString(w, fmt.Sprintf(`{"Error": "%v"}`, err))
+		io.WriteString(w, fmt.Sprintf(`{"Error": "%v"}`, jsonErr))
 	}
 
 	err := r.ParseForm()
@@ -801,10 +851,15 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 	if !checkIfAuthed(w, r) {
 		logIpAccess("unauthed attempt of admin panel GET access of %v from %v", r)
 		w.WriteHeader(401)
-		if jsonMode {
-			// rate limit is only increased for jsonMode because auth is expected for the API
-			// without jsonMode, a user might be trying to access the webui login
+
+		// check if auth credentials have been sent in the request
+		// if it is a user attempting to go to the admin login page, they shouldn't be limited
+		// once context sending (middleware) is set up this should be cleaner, but for now this will have to do
+		if jsonMode || len(r.CookiesNamed("shorty-auth-session")) != 0 || r.Header.Get("Authorization") != "" {
 			auth.RateLimitIncrement(clientIP)
+		}
+
+		if jsonMode {
 			io.WriteString(w, `{"Error": "Unauthenticated"}`)
 			return
 		}
@@ -825,20 +880,24 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 		domains, err := db.GetDomains()
 		if err != nil {
 			sendJSONError(err)
+			return
 		}
 		outstr, err := json.Marshal(domains)
 		if err != nil {
 			sendJSONError(err)
+			return
 		}
 		output = string(outstr)
 	case "get-links":
 		links, err := db.GetLinks()
 		if err != nil {
 			sendJSONError(err)
+			return
 		}
 		outstr, err := json.Marshal(links)
 		if err != nil {
 			sendJSONError(err)
+			return
 		}
 		output = string(outstr)
 	default:
@@ -928,7 +987,12 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		logoutClient = true
 
 	case "logout":
-		id := r.CookiesNamed("shorty-auth-session")[0].Value
+		idCookies := r.CookiesNamed("shorty-auth-session")
+		if len(idCookies) == 0 {
+			adminPage.NoticeError = "Error when logging out: could not find session cookie (are you using this over the API???)"
+			break
+		}
+		id := idCookies[0].Value
 		err := auth.DeleteSession(id)
 		if err != nil {
 			adminPage.NoticeError = fmt.Sprintf("Error when logging out: %v", err)
@@ -1046,7 +1110,14 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 
 	if jsonMode {
 		if adminPage.NoticeError != "" {
-			fmt.Fprintf(w, `{"Error": "%v"}`, adminPage.NoticeError)
+			jsonErr, marshalErr := json.Marshal(adminPage.NoticeError) // needs to be escaped, otherwise the error might make the JSON response not valid
+			if marshalErr != nil {
+				logger.Error(fmt.Sprintf("Error when marshalling JSON string: %v", marshalErr))
+				w.WriteHeader(500)
+				io.WriteString(w, "Internal Server Error!!")
+				return
+			}
+			fmt.Fprintf(w, `{"Error": "%v"}`, jsonErr)
 			return
 		}
 		if jsonObject != nil {
@@ -1073,7 +1144,7 @@ func handleShortUrl(w http.ResponseWriter, r *http.Request) {
 		logger.Error(fmt.Sprintf("Error when accessing link %v/%v: %v", r.Host, slug, err))
 	}
 
-	logIpAccess("accessed link "+slug+" of %v from %v", r)
+	logIpAccess(fmt.Sprintf("accessed link %v of %%v from %%v", slug), r)
 	link, err := db.GetLinkByData(r.Host, slug)
 	if err != nil {
 		if err == sql.ErrNoRows {
