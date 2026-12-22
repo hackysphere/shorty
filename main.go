@@ -668,6 +668,7 @@ func actionDeleteLink(id string) error {
 
 // This action handles setting and removing cookies.
 // It also adds to the ratelimiter if the password is incorrect.
+// (this is done because false is returned if there is a database error; not fault of client)
 // It DOES NOT redirect the client, that is out of scope
 //
 // Returns true if login succeeded, or false if it didn't.
@@ -696,7 +697,7 @@ func actionLogin(w http.ResponseWriter, r *http.Request, password string) bool {
 }
 
 // Logs the IP of the request with the domain using the template string t.
-// The first %v is replaced with the request host, the second is replaced with the request IP or the X-Forwarded-For header if it exists.
+// The first %v is replaced with the request host, the second is replaced with the client IP
 func logIpAccess(t string, r *http.Request) {
 	if config.LogIp {
 		logger.Info(fmt.Sprintf(t, r.Host, getClientIP(r)))
@@ -706,23 +707,26 @@ func logIpAccess(t string, r *http.Request) {
 func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 	var action, output string
 	sendError := func(err error) {
-		logger.Error(fmt.Sprintf("Error when handling action %v: %v", action, err))
+		logger.Error(fmt.Sprintf("Error when handling GET action %v: %v", action, err))
 		w.WriteHeader(400)
 		io.WriteString(w, fmt.Sprintf(`{"Error": "%v"}`, err))
 	}
 
+	logIpAccess("GET accessed admin panel of %v from %v", r)
+
 	err := r.ParseForm()
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error when parsing admin form: %v", err))
+		logger.Error(fmt.Sprintf("Error when parsing admin GET form: %v", err))
 		w.WriteHeader(500)
 		io.WriteString(w, "Internal Server Error!!")
 		return
 	}
 
+	// only logging with logIpAccess because these logs have no use without the IP used
 	clientIP := getClientIP(r)
 	jsonMode := r.Form.Has("json")
 	if rateLimited := auth.RateLimitCheck(clientIP); rateLimited {
-		logIpAccess("rate-limited attempt of admin panel access of %v from %v", r)
+		logIpAccess("rate-limited attempt of admin panel GET access of %v from %v", r)
 		w.WriteHeader(429)
 		if jsonMode {
 			io.WriteString(w, `{"Error": "Too many requests"}`)
@@ -731,6 +735,7 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "Too many requests!!!")
 		return
 	}
+	// same log reasoning as above
 	if authed := checkIfAuthed(r); !authed {
 		logIpAccess("unauthed attempt of admin panel GET access of %v from %v", r)
 		w.WriteHeader(401)
@@ -744,14 +749,12 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, htmlLogin)
 		return
 	}
-	logIpAccess("accessed admin panel of %v from %v", r)
 
 	if !jsonMode {
 		(&templateAdminData{}).WriteTemplate(w)
 		return
 	}
 
-	// FIXME: log better (GET [action]: log)
 	action = r.Form.Get("action")
 	switch action {
 	case "get-domains":
@@ -782,15 +785,16 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	logger.Info(fmt.Sprintf("GET admin panel, action: %v", action))
 	io.WriteString(w, output)
 }
 
 func handleAdminPost(w http.ResponseWriter, r *http.Request) {
-	logIpAccess("got admin action on %v from %v", r)
+	logIpAccess("got admin POST action on %v from %v", r)
 
 	err := r.ParseForm()
 	if err != nil {
-		logger.Error(fmt.Sprintf("Error when parsing admin form: %v", err))
+		logger.Error(fmt.Sprintf("Error when parsing admin POST form: %v", err))
 		w.WriteHeader(500)
 		io.WriteString(w, "Internal Server Error!!")
 		return
@@ -803,6 +807,8 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	adminPage := &templateAdminData{}
 	var jsonObject any
 
+	// only logging with logIpAccess because these logs have no use without the IP used
+	// (see handleAdminGet)
 	rateLimited := auth.RateLimitCheck(clientIP)
 	if rateLimited {
 		logIpAccess("rate-limited attempt of admin panel POST access of %v from %v", r)
@@ -815,10 +821,16 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// same log reasoning as for rate limit check
 	if action == "login" {
 		password := r.Form.Get("password")
-		ok := actionLogin(w, r, password)
-		fmt.Println("POST-action-login: ", ok)
+		if ok := actionLogin(w, r, password); !ok {
+			logIpAccess("failed to login on %v from %v", r)
+		} else {
+			logIpAccess("successfully logged in on %v from %v", r)
+		}
+		// redirecting to admin panel/login without form resubmission enabled
+		// this is okay here because there will be no notices for the user
 		http.Redirect(w, r, clientPath, 303)
 		return
 	}
@@ -918,18 +930,15 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// FIXME: log better (POST [action]: log)
 	if adminPage.NoticeError != "" {
 		w.WriteHeader(400)
-		logger.Error(adminPage.NoticeError)
+		logger.Error(fmt.Sprintf("POST admin action %v: %v", action, adminPage.NoticeError))
 	} else if adminPage.NoticeCreate != "" {
 		w.WriteHeader(201)
-		logger.Info(adminPage.NoticeCreate)
+		logger.Info(fmt.Sprintf("POST admin action %v [created]: %v", action, adminPage.NoticeCreate))
 	} else if adminPage.NoticeInfo != "" {
-		logger.Info(adminPage.NoticeInfo)
+		logger.Info(fmt.Sprintf("POST admin action %v: %v", action, adminPage.NoticeInfo))
 	}
-
-	// TODO: do not resubmit form if this page is refreshed from the client
 
 	if jsonMode {
 		if adminPage.NoticeError != "" {
@@ -946,6 +955,8 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 			w.Write(objString)
 		}
 	} else {
+		// there is no way to send a page to the client without allowing refresh form resubmission
+		// possible with storing state keys and changing template based on that, but that's too complex
 		adminPage.WriteTemplate(w)
 	}
 }
