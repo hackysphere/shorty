@@ -1254,18 +1254,19 @@ func main() {
 	logger.Info("started shorty " + shortyVersion)
 	logger.Info(fmt.Sprintf("using config %+v", config))
 
-	http.HandleFunc("GET /admin", handleAdminGet)
-	http.HandleFunc("POST /admin", handleAdminPost)
-	http.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /admin", handleAdminGet)
+	mux.HandleFunc("POST /admin", handleAdminPost)
+	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(404)
 		logIpAccess("accessed favicon of %v from %v", r)
 	})
-	http.HandleFunc("GET /{slug}", handleShortUrl)
-	http.HandleFunc("GET /{$}", handleRootPath)
-	http.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /{slug}", handleShortUrl)
+	mux.HandleFunc("GET /{$}", handleRootPath)
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(404)
 		io.WriteString(w, html404)
 		logIpAccess("accessed invalid path of %v from %v", r)
 	})
-	logger.Error(fmt.Sprint(http.ListenAndServe(fmt.Sprintf(":%v", config.Port), nil)))
+	logger.Error(fmt.Sprint(http.ListenAndServe(fmt.Sprintf(":%v", config.Port), mux)))
 }
