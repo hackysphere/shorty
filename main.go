@@ -137,7 +137,7 @@ type authManager struct {
 }
 
 func newAuthManager(hashFilePath string, shortyDB *ShortyDB) (*authManager, error) {
-	hashFile, err := os.OpenFile(hashFilePath, os.O_CREATE|os.O_RDWR, 0644)
+	hashFile, err := os.OpenFile(hashFilePath, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
 	}
@@ -179,7 +179,7 @@ func newAuthManager(hashFilePath string, shortyDB *ShortyDB) (*authManager, erro
 }
 
 // returns true if ip is over rate limit
-func (am *authManager) RateLimitCheck(ip string) bool {
+func (am *authManager) CheckRateLimit(ip string) bool {
 	am.rlDBLock.RLock()
 	defer am.rlDBLock.RUnlock()
 
@@ -197,7 +197,7 @@ func (am *authManager) RateLimitCheck(ip string) bool {
 	return true
 }
 
-func (am *authManager) RateLimitIncrement(ip string) {
+func (am *authManager) IncrementRateLimit(ip string) {
 	am.rlDBLock.Lock()
 	defer am.rlDBLock.Unlock()
 
@@ -227,6 +227,10 @@ func (am *authManager) ValidatePassword(password string) bool {
 }
 
 func (am *authManager) ChangePassword(password string) error {
+	if len(password) == 0 {
+		return errors.New("password is blank")
+	}
+
 	am.hashLock.Lock()
 	defer am.hashLock.Unlock()
 
@@ -248,14 +252,13 @@ func (am *authManager) ChangePassword(password string) error {
 }
 
 func (am *authManager) ValidateSession(id string) error {
-	hashedID := sha256.Sum256([]byte(id))
-	b64ID := base64.StdEncoding.EncodeToString(hashedID[:])
+	b64ID := base64Hash(id)
 	session, err := am.db.GetAuthSession(b64ID)
 	if err != nil {
 		return err
 	}
 	if time.Now().After(session.Expiry) {
-		am.db.DeleteAuthSession(id)
+		am.db.DeleteAuthSession(b64ID)
 		return ErrAuthSessionExpired
 	}
 	return nil
@@ -299,7 +302,12 @@ func generateRandomString(charset string, count int) string {
 	var slug []byte
 	charsetLen := len(charset)
 	for range count {
-		loc, _ := rand.Int(rand.Reader, big.NewInt(int64(charsetLen)))
+		loc, err := rand.Int(rand.Reader, big.NewInt(int64(charsetLen)))
+		// need to handle error because loc is a pointer instead of a value
+		if err != nil {
+			logger.Warn(fmt.Sprintf("rand.Int failed to generate, assuming 0: %v", err))
+			loc = big.NewInt(0)
+		}
 		slug = append(slug, charset[int(loc.Int64())])
 	}
 	return string(slug)
@@ -575,11 +583,28 @@ func isValidLink(link string) error {
 }
 
 func getClientIP(r *http.Request) string {
-	clientIP := r.RemoteAddr[:strings.LastIndex(r.RemoteAddr, ":")]
+	clientIP := r.RemoteAddr
+	if strings.ContainsRune(clientIP, ':') {
+		clientIP = clientIP[:strings.LastIndex(clientIP, ":")]
+	}
 	if r.Header.Get("X-Forwarded-For") != "" {
 		clientIP = r.Header.Get("X-Forwarded-For")
+
+		// caddy will put real client IP to the left of a comma if using cloudflare
+		// ("clientip, cloudflareorproxyip")
+		if strings.ContainsRune(clientIP, ',') {
+			clientIP = clientIP[:strings.LastIndex(clientIP, ",")]
+		}
 	}
 	return clientIP
+}
+
+// required for cookie domain
+func getHostNoPort(host string) string {
+	if strings.ContainsRune(host, ':') {
+		host = host[:strings.LastIndex(host, ":")]
+	}
+	return host
 }
 
 func writeHTTP500(w http.ResponseWriter) {
@@ -737,7 +762,7 @@ func actionDeleteLink(id string) error {
 // Errors are not returned as they will not be displayed to the client
 func actionLogin(w http.ResponseWriter, r *http.Request, password string) bool {
 	if !auth.ValidatePassword(password) {
-		auth.RateLimitIncrement(getClientIP(r))
+		auth.IncrementRateLimit(getClientIP(r))
 		return false
 	}
 
@@ -749,6 +774,8 @@ func actionLogin(w http.ResponseWriter, r *http.Request, password string) bool {
 	// removing cookies is not needed as this *should* override the existing cookie
 	sessionCookie := http.Cookie{
 		Name:     "shorty-auth-session",
+		Domain:   getHostNoPort(r.Host),
+		Path:     "/",
 		Value:    session,
 		Expires:  time.Now().AddDate(0, 6, 0),
 		HttpOnly: true,
@@ -915,7 +942,7 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 			adminPage.NoticeError = fmt.Sprintf("Error when logging out: %v", err)
 			break
 		}
-		logger.Info(fmt.Sprintf("Logged out session %v", id))
+		logIPAccess("logged out session", r)
 		logoutClient = true
 
 	case "new-domain":
@@ -1137,12 +1164,20 @@ func logRequestMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+func applyAuthHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Security-Policy", `frame-ancestors 'none'`)
+		next.ServeHTTP(w, r)
+	})
+}
+
 func rateLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		clientIP := getClientIP(r)
 		jsonMode := r.Form.Has("json")
 
-		if auth.RateLimitCheck(clientIP) {
+		if auth.CheckRateLimit(clientIP) {
 			logIPAccess("rate limited client", r)
 			w.WriteHeader(429)
 			if jsonMode {
@@ -1179,6 +1214,8 @@ func authMiddleware(next http.Handler) http.Handler {
 				case sql.ErrNoRows:
 					expiredCookie := http.Cookie{
 						Name:    "shorty-auth-session",
+						Domain:  getHostNoPort(r.Host),
+						Path:    "/",
 						Expires: time.Time{},
 						MaxAge:  -1,
 					}
@@ -1190,7 +1227,7 @@ func authMiddleware(next http.Handler) http.Handler {
 		}
 
 		if !authenticated && (basicAuthOk || len(cookies) > 0) && !config.NoAuth {
-			auth.RateLimitIncrement(getClientIP(r))
+			auth.IncrementRateLimit(getClientIP(r))
 		}
 
 		r = r.WithContext(context.WithValue(r.Context(), "authenticated", authenticated))
@@ -1278,7 +1315,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	authStack := func(next http.HandlerFunc) http.Handler {
-		return rateLimitMiddleware(authMiddleware(http.HandlerFunc(next)))
+		return applyAuthHeadersMiddleware(rateLimitMiddleware(authMiddleware(http.HandlerFunc(next))))
 	}
 
 	mux.Handle("GET /admin", authStack(handleAdminGet))

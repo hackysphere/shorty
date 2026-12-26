@@ -14,13 +14,13 @@ a very lightweight link shortener written in go
   * [methods](#methods)
 
 ## features
-- multiple domains
-- internationalized domains
-- link expiry dates
-- link usage limits
-- link usage count tracking
-- only three go dependencies (8 including indirect)
-- 15MB binary, 6.8MB docker image
+- supports multiple domains
+- supports internationalized domains
+- supports link expiry dates
+- supports link usage limits
+- supports link usage count tracking
+- only imports three go dependencies (8 including indirect)
+- 15MB self-contained binary, 6.8MB docker image
 - no javascript!
 - no ai!
 
