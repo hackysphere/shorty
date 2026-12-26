@@ -64,6 +64,7 @@ services:
 1. add a domain (or multiple)
 1. add a link (or multiple)
     - if you leave the slug blank, a 5-character ASCII one will be generated. lookalike symbols (ex: i/l/1) will not be used
+    - leaving out the usage limit or setting it to 0 will allow unlimited uses, setting it to -1 will disable the link
     - the date and time is in UTC, regardless of your timezone
 
 clicking on the "shorty" link at the top of the page will reload the admin page.
