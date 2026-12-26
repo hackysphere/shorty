@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -35,7 +36,7 @@ const jsDateTimeFormat = "2006-01-02T15:04"
 const slugCharset = "abcdefghkmnpqrstuvwxyz"
 const passwordCharset = `abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890~!@#$%^&*_+-=(){}[]<>/\'",.:;`
 
-const rateLimitAuthLimit = 30 // 30 invalid auths per minute per IP
+const rateLimitAuthLimit = 30 // rate limit per minute per IP
 
 var restrictedSlugs = []string{"admin", "favicon.ico"}
 var shortyVersion = func() string { i, _ := debug.ReadBuildInfo(); return i.Main.Version }()
@@ -260,18 +261,13 @@ func (am *authManager) ValidateSession(id string) error {
 }
 
 func (am *authManager) CreateSession() (string, error) {
-	session := uuid.New().String()
-	hashedSession := sha256.Sum256([]byte(session))
-	b64Session := base64.StdEncoding.EncodeToString(hashedSession[:])
+	id := uuid.New().String()
 	futureDate := time.Now().AddDate(0, 6, 0) // new sessions expire after 6 months
-	return session, am.db.CreateAuthSession(b64Session, futureDate)
+	return id, am.db.CreateAuthSession(base64Hash(id), futureDate)
 }
 
-// this function exists only for consistency with auth operations.
-// THIS MAY BE REMOVED LATER WITHOUT A CHANGE IN A MAJOR VERSION!
-// DO NOT USE PUBLICLY
 func (am *authManager) DeleteSession(id string) error {
-	return am.db.DeleteAuthSession(id)
+	return am.db.DeleteAuthSession(base64Hash(id))
 }
 
 // this function exists only for consistency with auth operations.
@@ -306,6 +302,11 @@ func generateRandomString(charset string, count int) string {
 		slug = append(slug, charset[int(loc.Int64())])
 	}
 	return string(slug)
+}
+
+func base64Hash(s string) string {
+	hash := sha256.Sum256([]byte(s))
+	return base64.StdEncoding.EncodeToString(hash[:])
 }
 
 type Domain struct {
@@ -572,38 +573,6 @@ func isValidLink(link string) error {
 	return nil
 }
 
-func checkIfAuthed(w http.ResponseWriter, r *http.Request) bool {
-	_, password, ok := r.BasicAuth()
-	if ok {
-		return auth.ValidatePassword(password)
-	}
-
-	cookies := r.CookiesNamed("shorty-auth-session")
-	if len(cookies) == 0 {
-		return false
-	}
-	session := cookies[0].Value
-	if len(session) == 0 {
-		return false
-	}
-
-	err := auth.ValidateSession(cookies[0].Value)
-	if err == ErrAuthSessionExpired || err == sql.ErrNoRows {
-		expiredCookie := http.Cookie{
-			Name:    "shorty-auth-session",
-			Expires: time.Time{},
-			MaxAge:  -1,
-		}
-		http.SetCookie(w, &expiredCookie)
-		return false
-	}
-	if err != nil {
-		logger.Error(fmt.Sprintf("Error when checking session auth token: %v", err))
-		return false
-	}
-	return true
-}
-
 func getClientIP(r *http.Request) string {
 	clientIP := r.RemoteAddr[:strings.LastIndex(r.RemoteAddr, ":")]
 	if r.Header.Get("X-Forwarded-For") != "" {
@@ -816,20 +785,11 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clientIP := getClientIP(r)
 	jsonMode := r.Form.Has("json")
 
-	if !checkIfAuthed(w, r) {
+	if !r.Context().Value("authenticated").(bool) {
 		logIPAccess("unauthed attempt of admin panel GET access", r)
 		w.WriteHeader(401)
-
-		// check if auth credentials have been sent in the request
-		// if it is a user attempting to go to the admin login page, they shouldn't be limited
-		// once context sending (middleware) is set up this should be cleaner, but for now this will have to do
-		if jsonMode || len(r.CookiesNamed("shorty-auth-session")) != 0 || r.Header.Get("Authorization") != "" {
-			auth.RateLimitIncrement(clientIP)
-		}
-
 		if jsonMode {
 			io.WriteString(w, `{"Error": "Unauthenticated"}`)
 			return
@@ -889,7 +849,6 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clientIP := getClientIP(r)
 	clientPath := r.URL.EscapedPath()
 	jsonMode := r.Form.Has("json")
 	action := r.Form.Get("action")
@@ -910,9 +869,8 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !checkIfAuthed(w, r) {
+	if !r.Context().Value("authenticated").(bool) {
 		logIPAccess("unauthed attempt of admin panel POST access", r)
-		auth.RateLimitIncrement(clientIP)
 		if jsonMode {
 			w.WriteHeader(401)
 			io.WriteString(w, `{"Error": "Unauthenticated"}`)
@@ -1050,7 +1008,7 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if logoutClient {
-		// cookie deletion is handled on next GET request
+		// cookie deletion is handled on next GET request, although with a rate limit increment
 		http.Redirect(w, r, clientPath, 303)
 		return
 	}
@@ -1194,6 +1152,46 @@ func rateLimitMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// this cannot deny requests because the routes also have unauthenticated actions
+func authMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, password, basicAuthOk := r.BasicAuth()
+		cookies := r.CookiesNamed("shorty-auth-session")
+		authenticated := false
+
+		if basicAuthOk && auth.ValidatePassword(password) {
+			authenticated = true
+		} else if len(cookies) > 0 {
+			session := cookies[0].Value
+			if len(session) > 0 {
+				err := auth.ValidateSession(session)
+				switch err {
+				case nil:
+					authenticated = true
+				case ErrAuthSessionExpired:
+					fallthrough
+				case sql.ErrNoRows:
+					expiredCookie := http.Cookie{
+						Name:    "shorty-auth-session",
+						Expires: time.Time{},
+						MaxAge:  -1,
+					}
+					http.SetCookie(w, &expiredCookie)
+				default:
+					logger.Error(fmt.Sprintf("Error when checking session auth token: %v", err))
+				}
+			}
+		}
+
+		if !authenticated && (basicAuthOk || len(cookies) > 0) {
+			auth.RateLimitIncrement(getClientIP(r))
+		}
+
+		r = r.WithContext(context.WithValue(r.Context(), "authenticated", authenticated))
+		next.ServeHTTP(w, r)
+	})
+}
+
 func main() {
 	if val, ok := os.LookupEnv("SHORTY_DATA_DIR"); ok {
 		config.DataDir = filepath.Clean(val)
@@ -1262,10 +1260,12 @@ func main() {
 	logger.Info(fmt.Sprintf("using config %+v", config))
 
 	mux := http.NewServeMux()
-	authStack := rateLimitMiddleware
+	authStack := func(next http.HandlerFunc) http.Handler {
+		return rateLimitMiddleware(authMiddleware(http.HandlerFunc(next)))
+	}
 
-	mux.Handle("GET /admin", authStack(http.HandlerFunc(handleAdminGet)))
-	mux.Handle("POST /admin", authStack(http.HandlerFunc(handleAdminPost)))
+	mux.Handle("GET /admin", authStack(handleAdminGet))
+	mux.Handle("POST /admin", authStack(handleAdminPost))
 	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(404)
 	})
