@@ -5,6 +5,7 @@ a very lightweight link shortener written in go
   * [with docker](#with-docker)
   * [with docker compose](#with-docker-compose)
   * [with binary](#with-binary)
+* [usage](#usage)
 * [security-related notes](#security-related-notes)
 * [config](#config)
 * [faq](#faq)
@@ -18,9 +19,10 @@ a very lightweight link shortener written in go
 - link expiry dates
 - link usage limits
 - link usage count tracking
-- single go file
 - only three go dependencies (8 including indirect)
+- 15MB binary, 6.8MB docker image
 - no javascript!
+- no ai!
 
 # quickstart
 run through the steps below for your deployment method, then check the console to see your initial login password (and change it!)  
@@ -39,6 +41,7 @@ services:
         # SHORTY_DATA_DIR: ./data/
         # SHORTY_LOG_IP: 1
         # SHORTY_PORT: 7291
+        # SHORTY_NOAUTH: 0
     ports:
       - 7291:7291
     volumes:
@@ -51,19 +54,44 @@ services:
 1. compile the app: `go build .`
 1. start the app: `./shorty`
 
+# usage
+1. add DNS entries for *all* of the domains you will be using with shorty
+    - this does not apply if you are connecting via hostname (ex: tailscale, ip, etc)
+1. start the server and copy the password
+1. login at `[shorty domain/hostname]/admin`
+    - this will work on *any* of your deployed domains/hostnames
+1. *RECOMMENDED:* change the password
+1. add a domain (or multiple)
+1. add a link (or multiple)
+    - if you leave the slug blank, a 5-character ASCII one will be generated. lookalike symbols (ex: i/l/1) will not be used
+    - the date and time is in UTC, regardless of your timezone
+
+clicking on the "shorty" link at the top of the page will reload the admin page.
+this can be used to reload the page without resubmitting the form as a browser refresh will do.
+
 # security-related notes
 shorty assumes that you are using a (properly set up) reverse proxy. tls is handled through your reverse proxy and X-Forwarded-For headers are trusted automatically.
 **DO NOT use shorty without a reverse proxy on the public internet!!**
+
+you are able to disable auth with `SHORTY_NOAUTH`, but this is intended for proxy-handled auth.
+there are no features for public user link creation, as any user would be able to see and edit the domain and link lists.
+
+shorty does not use a default/main domain, so accessing the admin panel is possible from any used and accessible domain.
+(although it is recommended to use a "primary" one if you are using a password manager)
+if you are using reverse-proxy auth, make sure to secure *all* deployed domains.
 
 a rate limit of 30 invalid authentications per second per ip is enforced
 
 # config
 config is passed through environment variables
-* `SHORTY_DATA_DIR`: path to directory to store log files and database (default `./data`)
-* `SHORTY_LOG_IP`: whether to log IPs in log files/output (default `1` (true))
+* `SHORTY_DATA_DIR` (default `./data/`): path to directory to store log files and database (default `./data`)
+* `SHORTY_LOG_IP` (default `1` (enabled), use `0` to disable): whether to log IPs in log files/output
   * to disable all identifiable tracking, turn this setting off
-* `SHORTY_PORT`: port to run shorty on
+* `SHORTY_PORT` (default `7291`): port to run shorty on
   * this will not change the port that docker will expose
+* `SHORTY_NOAUTH` (default `0` (disabled), use `1` to enable): whether to disable auth
+  * intended for cases where your reverse proxy manages auth
+  * logout and password change buttons will still be visible, but they will have no effect or send an error
 
 # faq
 ## why is feature xyz not implemented?
@@ -91,6 +119,13 @@ if it gets too complex or more features need to be added I will reconsider
 
 ## why are structs like ShortyDB exported?
 in case you want to change the database manually, some structs are exported
+
+## will there be OIDC auth
+probably not if the requirements for setup are too large (I have not checked as of yet)
+
+## using UTC is annoying!
+HTML does not have a way to send the client's timezone, so UTC is the only safe option  
+it is possible to make local timezones work, but that would involve some very strange code (as far as I know)
 
 ## alternatives?
 if you want more functionality, consider checking out [shlink](https://shlink.io/)  

@@ -45,7 +45,8 @@ var config = struct {
 	DataDir string
 	LogIp   bool
 	Port    int
-}{"data", true, 7291}
+	NoAuth  bool
+}{"data", true, 7291, false}
 var logger *slog.Logger
 
 var auth *authManager
@@ -619,6 +620,8 @@ func actionCreateLink(domain, slug, longurl, usagelimit, expiry string) (*Link, 
 	// those checks are done in the database method
 	// errors for those will be sent from the database method instead of queries here
 
+	// expiry will always have to be in UTC due to go's conversion
+
 	var linkObj Link
 
 	linkObj.Domain = domain
@@ -749,7 +752,7 @@ func actionLogin(w http.ResponseWriter, r *http.Request, password string) bool {
 		Value:    session,
 		Expires:  time.Now().AddDate(0, 6, 0),
 		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
+		SameSite: http.SameSiteLaxMode,
 	}
 	http.SetCookie(w, &sessionCookie)
 	return true
@@ -840,7 +843,6 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, output)
 }
 
-// TODO: eventually clean up and move all switchcase logic into handlers with (w, r) inputs
 func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	err := r.ParseForm()
 	if err != nil {
@@ -1069,6 +1071,8 @@ func handleShortUrl(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if link.UsageCount < link.UsageLimit || link.UsageLimit == 0 {
+		// no need to convert timezones, go does that automatically
+		// (this doesn't really matter because shorty only uses UTC)
 		if time.Now().Before(link.Expiry) || link.Expiry.IsZero() {
 			if err := db.IncrementLinkUsage(link.ID); err != nil {
 				sendError(err)
@@ -1159,7 +1163,9 @@ func authMiddleware(next http.Handler) http.Handler {
 		cookies := r.CookiesNamed("shorty-auth-session")
 		authenticated := false
 
-		if basicAuthOk && auth.ValidatePassword(password) {
+		if config.NoAuth {
+			authenticated = true
+		} else if basicAuthOk && auth.ValidatePassword(password) {
 			authenticated = true
 		} else if len(cookies) > 0 {
 			session := cookies[0].Value
@@ -1183,7 +1189,7 @@ func authMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		if !authenticated && (basicAuthOk || len(cookies) > 0) {
+		if !authenticated && (basicAuthOk || len(cookies) > 0) && !config.NoAuth {
 			auth.RateLimitIncrement(getClientIP(r))
 		}
 
@@ -1215,17 +1221,28 @@ func main() {
 			config.Port = int(portInt64)
 		}
 	}
+	if val, ok := os.LookupEnv("SHORTY_NOAUTH"); ok {
+		noauth, err := strconv.ParseBool(val)
+		if err != nil {
+			fmt.Printf("WARN: environment variable SHORTY_LOG_IP was not able to be parsed, assuming it is set to true\nerror: %v\n", err)
+		} else {
+			config.NoAuth = noauth
+			if noauth {
+				fmt.Println("SHORTY_NOAUTH is enabled, make sure you have protected all domain endpoints!!")
+			}
+		}
+	}
 
 	err := os.MkdirAll(config.DataDir, 0755)
 	if err != nil {
 		// this must exit the program because the database will not be persistent
-		fmt.Println("Error when making data directory\n", err)
+		fmt.Printf("Error when making data directory: %v\n", err)
 		os.Exit(1)
 	}
 
 	db, err = NewShortyDB(config.DataDir + "/shorty.db")
 	if err != nil {
-		fmt.Println("Error when setting up database\n", err)
+		fmt.Printf("Error when setting up database: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -1235,7 +1252,7 @@ func main() {
 		os.Exit(1)
 	}
 	if err != nil {
-		fmt.Println("Error when setting up authmanager\n", err)
+		fmt.Printf("Error when setting up authmanager: %v\n", err)
 		os.Exit(1)
 	}
 	if err := auth.PruneSessions(); err != nil {
