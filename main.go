@@ -1,7 +1,3 @@
-// TODO:
-// some things todo later:
-// - "middleware" for rate limiting (might need to not be middleware)
-
 package main
 
 import (
@@ -576,21 +572,6 @@ func isValidLink(link string) error {
 	return nil
 }
 
-// returns true if client was rate limited.
-// this function also handles sending the client a response
-func rateLimitHandle(w http.ResponseWriter, clientIP string, jsonMode bool) bool {
-	if auth.RateLimitCheck(clientIP) {
-		w.WriteHeader(429)
-		if jsonMode {
-			io.WriteString(w, `{"Error": "Too many requests"}`)
-			return true
-		}
-		io.WriteString(w, "Too many requests!!!")
-		return true
-	}
-	return false
-}
-
 func checkIfAuthed(w http.ResponseWriter, r *http.Request) bool {
 	_, password, ok := r.BasicAuth()
 	if ok {
@@ -817,7 +798,7 @@ func logIPAccess(m string, r *http.Request) {
 func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 	var action, output string
 	sendJSONError := func(err error) {
-		jsonErr, marshalErr := json.Marshal(err.Error()) // needs to be escaped, otherwise the error might make the JSON response not valid
+		jsonErrBytes, marshalErr := json.Marshal(err.Error()) // needs to be escaped, otherwise the error might make the JSON response not valid
 		if marshalErr != nil {
 			logger.Error(fmt.Sprintf("Error when marshalling JSON string: %v", marshalErr))
 			writeHTTP500(w)
@@ -825,7 +806,7 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 		}
 		logger.Error(fmt.Sprintf("Error when handling GET action %v: %v", action, err))
 		w.WriteHeader(400)
-		io.WriteString(w, fmt.Sprintf(`{"Error": %v}`, jsonErr))
+		io.WriteString(w, fmt.Sprintf(`{"Error": %v}`, string(jsonErrBytes)))
 	}
 
 	err := r.ParseForm()
@@ -838,10 +819,6 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 	clientIP := getClientIP(r)
 	jsonMode := r.Form.Has("json")
 
-	if rateLimitHandle(w, clientIP, jsonMode) {
-		logIPAccess("rate-limited attempt of admin panel GET access", r)
-		return
-	}
 	if !checkIfAuthed(w, r) {
 		logIPAccess("unauthed attempt of admin panel GET access", r)
 		w.WriteHeader(401)
@@ -919,11 +896,6 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	adminPage := &templateAdminData{}
 	logoutClient := false
 	var jsonObject any // this must be marshal-able otherwise http500
-
-	if rateLimitHandle(w, clientIP, jsonMode) {
-		logIPAccess("rate-limited attempt of admin panel POST access", r)
-		return
-	}
 
 	if action == "login" {
 		password := r.Form.Get("password")
@@ -1095,13 +1067,13 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 
 	if jsonMode {
 		if adminPage.NoticeError != "" {
-			jsonErr, marshalErr := json.Marshal(adminPage.NoticeError) // needs to be escaped, otherwise the error might make the JSON response not valid
+			jsonErrBytes, marshalErr := json.Marshal(adminPage.NoticeError) // needs to be escaped, otherwise the error might make the JSON response not valid
 			if marshalErr != nil {
 				logger.Error(fmt.Sprintf("Error when marshalling JSON string: %v", marshalErr))
 				writeHTTP500(w)
 				return
 			}
-			fmt.Fprintf(w, `{"Error": %v}`, jsonErr)
+			fmt.Fprintf(w, `{"Error": %v}`, string(jsonErrBytes))
 			return
 		}
 		if jsonObject != nil {
@@ -1169,16 +1141,21 @@ func handleRootPath(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func logRequestMiddleware(next http.Handler) http.Handler {
+// this is a very simple middleware because this doesn't really fit into any other middleware
+func parseFormMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		clientIP := getClientIP(r)
-
-		// FIXME: move initial parsing into a higher middleware when that's implemented
-		if err := r.ParseForm(); err != nil {
+		err := r.ParseForm()
+		if err != nil {
 			logger.Error(fmt.Sprintf("Failed to parse HTTP form: %v", err))
 			writeHTTP500(w)
 			return
 		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func logRequestMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		action := r.Form.Get("action")
 		jsonMode := r.Form.Get("json")
 
@@ -1190,9 +1167,29 @@ func logRequestMiddleware(next http.Handler) http.Handler {
 			logString += " JSON"
 		}
 		if config.LogIp {
+			clientIP := getClientIP(r)
 			logString += fmt.Sprintf(" [%v]", clientIP)
 		}
 		logger.Info(logString)
+		next.ServeHTTP(w, r)
+	})
+}
+
+func rateLimitMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		clientIP := getClientIP(r)
+		jsonMode := r.Form.Has("json")
+
+		if auth.RateLimitCheck(clientIP) {
+			logIPAccess("rate limited client", r)
+			w.WriteHeader(429)
+			if jsonMode {
+				io.WriteString(w, `{"Error": "Too many requests"}`)
+			} else {
+				io.WriteString(w, "Too many requests!!!")
+			}
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -1265,8 +1262,10 @@ func main() {
 	logger.Info(fmt.Sprintf("using config %+v", config))
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /admin", handleAdminGet)
-	mux.HandleFunc("POST /admin", handleAdminPost)
+	authStack := rateLimitMiddleware
+
+	mux.Handle("GET /admin", authStack(http.HandlerFunc(handleAdminGet)))
+	mux.Handle("POST /admin", authStack(http.HandlerFunc(handleAdminPost)))
 	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(404)
 	})
@@ -1277,6 +1276,6 @@ func main() {
 		io.WriteString(w, html404)
 	})
 
-	muxWrapped := logRequestMiddleware(mux)
+	muxWrapped := parseFormMiddleware(logRequestMiddleware(mux))
 	logger.Error(fmt.Sprint(http.ListenAndServe(fmt.Sprintf(":%v", config.Port), muxWrapped)))
 }
