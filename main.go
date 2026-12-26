@@ -1,8 +1,6 @@
 // TODO:
 // some things todo later:
-// - middleware for IP logging
 // - "middleware" for rate limiting (might need to not be middleware)
-// - middleware to add CORS and CSP
 
 package main
 
@@ -43,11 +41,8 @@ const passwordCharset = `abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ123
 
 const rateLimitAuthLimit = 30 // 30 invalid auths per minute per IP
 
-// this is not in the config struct because it is not set by the user
-var shortyVersion = func() string { i, _ := debug.ReadBuildInfo(); return i.Main.Version }()
-
-// arrays and slices cannot be constant in go
 var restrictedSlugs = []string{"admin", "favicon.ico"}
+var shortyVersion = func() string { i, _ := debug.ReadBuildInfo(); return i.Main.Version }()
 
 var config = struct {
 	DataDir string
@@ -143,7 +138,7 @@ type authManager struct {
 	rlDBLock    sync.RWMutex // to be locked when accessing rateLimitDB
 }
 
-func NewAuthManager(hashFilePath string, shortyDB *ShortyDB) (*authManager, error) {
+func newAuthManager(hashFilePath string, shortyDB *ShortyDB) (*authManager, error) {
 	hashFile, err := os.OpenFile(hashFilePath, os.O_CREATE|os.O_RDWR, 0644)
 	if err != nil {
 		return nil, err
@@ -181,9 +176,6 @@ func NewAuthManager(hashFilePath string, shortyDB *ShortyDB) (*authManager, erro
 		hash:        hash,
 		db:          shortyDB,
 		rateLimitDB: make(map[string]rateLimitSession),
-	}
-	if err := am.PruneSessions(); err != nil {
-		return nil, err
 	}
 	return &am, nil
 }
@@ -236,6 +228,27 @@ func (am *authManager) ValidatePassword(password string) bool {
 	return ok
 }
 
+func (am *authManager) ChangePassword(password string) error {
+	am.hashLock.Lock()
+	defer am.hashLock.Unlock()
+
+	hash, err := argon2id.CreateHash(password, argon2id.DefaultParams)
+	if err != nil {
+		return err
+	}
+	if err := am.hashFile.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := am.hashFile.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(am.hashFile, hash); err != nil {
+		return err
+	}
+	am.hash = hash
+	return nil
+}
+
 func (am *authManager) ValidateSession(id string) error {
 	hashedID := sha256.Sum256([]byte(id))
 	b64ID := base64.StdEncoding.EncodeToString(hashedID[:])
@@ -285,27 +298,6 @@ func (am *authManager) PruneSessions() error {
 			}
 		}
 	}
-	return nil
-}
-
-func (am *authManager) ChangePassword(password string) error {
-	am.hashLock.Lock()
-	defer am.hashLock.Unlock()
-
-	hash, err := argon2id.CreateHash(password, argon2id.DefaultParams)
-	if err != nil {
-		return err
-	}
-	if err := am.hashFile.Truncate(0); err != nil {
-		return err
-	}
-	if _, err := am.hashFile.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	if _, err := io.WriteString(am.hashFile, hash); err != nil {
-		return err
-	}
-	am.hash = hash
 	return nil
 }
 
@@ -639,6 +631,11 @@ func getClientIP(r *http.Request) string {
 	return clientIP
 }
 
+func writeHTTP500(w http.ResponseWriter) {
+	w.WriteHeader(500)
+	io.WriteString(w, "Internal Server Error!!")
+}
+
 // pointer to Domain used so that it doesn't have to be declared on each error in this function
 func actionCreateDomain(domain, redirect string) (*Domain, error) {
 	formattedDomain, err := convertDomain(domain)
@@ -808,48 +805,45 @@ func actionLogin(w http.ResponseWriter, r *http.Request, password string) bool {
 	return true
 }
 
-// Logs the IP of the request with the domain using the template string t.
-// The first %v is replaced with the request host, the second is replaced with the client IP
-func logIpAccess(t string, r *http.Request) {
+// Logs a message to console with a prepended hostname; also prepends IP address if IP logging is enabled
+func logIPAccess(m string, r *http.Request) {
+	logString := fmt.Sprintf("(%v)", r.Host)
 	if config.LogIp {
-		logger.Info(fmt.Sprintf(t, r.Host, getClientIP(r)))
+		logString += fmt.Sprintf(" [%v]", getClientIP(r))
 	}
+	logger.Info(fmt.Sprintf("%v: %v", logString, m))
 }
 
 func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 	var action, output string
 	sendJSONError := func(err error) {
-		jsonErr, marshalErr := json.Marshal(err) // needs to be escaped, otherwise the error might make the JSON response not valid
+		jsonErr, marshalErr := json.Marshal(err.Error()) // needs to be escaped, otherwise the error might make the JSON response not valid
 		if marshalErr != nil {
 			logger.Error(fmt.Sprintf("Error when marshalling JSON string: %v", marshalErr))
-			w.WriteHeader(500)
-			io.WriteString(w, "Internal Server Error!!")
+			writeHTTP500(w)
 			return
 		}
 		logger.Error(fmt.Sprintf("Error when handling GET action %v: %v", action, err))
 		w.WriteHeader(400)
-		io.WriteString(w, fmt.Sprintf(`{"Error": "%v"}`, jsonErr))
+		io.WriteString(w, fmt.Sprintf(`{"Error": %v}`, jsonErr))
 	}
 
 	err := r.ParseForm()
 	if err != nil {
 		logger.Error(fmt.Sprintf("Error when parsing admin GET form: %v", err))
-		w.WriteHeader(500)
-		io.WriteString(w, "Internal Server Error!!")
+		writeHTTP500(w)
 		return
 	}
 
 	clientIP := getClientIP(r)
 	jsonMode := r.Form.Has("json")
 
-	// only logging with logIpAccess because these logs have no use without the IP used
 	if rateLimitHandle(w, clientIP, jsonMode) {
-		logIpAccess("rate-limited attempt of admin panel GET access of %v from %v", r)
+		logIPAccess("rate-limited attempt of admin panel GET access", r)
 		return
 	}
-	// same log reasoning as above
 	if !checkIfAuthed(w, r) {
-		logIpAccess("unauthed attempt of admin panel GET access of %v from %v", r)
+		logIPAccess("unauthed attempt of admin panel GET access", r)
 		w.WriteHeader(401)
 
 		// check if auth credentials have been sent in the request
@@ -866,8 +860,6 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, htmlLogin)
 		return
 	}
-
-	logIpAccess("GET accessed admin panel of %v from %v", r)
 
 	if !jsonMode {
 		(&templateAdminData{}).WriteTemplate(w)
@@ -908,16 +900,15 @@ func handleAdminGet(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	logger.Info(fmt.Sprintf("GET admin panel, action: %v", action))
 	io.WriteString(w, output)
 }
 
+// TODO: eventually clean up and move all switchcase logic into handlers with (w, r) inputs
 func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	err := r.ParseForm()
 	if err != nil {
 		logger.Error(fmt.Sprintf("Error when parsing admin POST form: %v", err))
-		w.WriteHeader(500)
-		io.WriteString(w, "Internal Server Error!!")
+		writeHTTP500(w)
 		return
 	}
 
@@ -927,22 +918,19 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	action := r.Form.Get("action")
 	adminPage := &templateAdminData{}
 	logoutClient := false
-	var jsonObject any
+	var jsonObject any // this must be marshal-able otherwise http500
 
-	// only logging with logIpAccess because these logs have no use without the IP used
-	// (see handleAdminGet)
 	if rateLimitHandle(w, clientIP, jsonMode) {
-		logIpAccess("rate-limited attempt of admin panel POST access of %v from %v", r)
+		logIPAccess("rate-limited attempt of admin panel POST access", r)
 		return
 	}
 
-	// same log reasoning as for rate limit check
 	if action == "login" {
 		password := r.Form.Get("password")
 		if actionLogin(w, r, password) {
-			logIpAccess("successfully logged in on %v from %v", r)
+			logIPAccess("successfully logged in", r)
 		} else {
-			logIpAccess("failed to login on %v from %v", r)
+			logIPAccess("failed to login", r)
 		}
 		// redirecting to admin panel/login without form resubmission enabled
 		// this is okay here because there will be no notices for the user
@@ -950,9 +938,8 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// same log reasoning as for rate limit check
 	if !checkIfAuthed(w, r) {
-		logIpAccess("unauthed attempt of admin panel POST access of %v from %v", r)
+		logIPAccess("unauthed attempt of admin panel POST access", r)
 		auth.RateLimitIncrement(clientIP)
 		if jsonMode {
 			w.WriteHeader(401)
@@ -963,8 +950,6 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, clientPath, 303)
 		return
 	}
-
-	logIpAccess("got admin POST action on %v from %v", r)
 
 	switch action {
 	case "change-password":
@@ -1100,12 +1085,12 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 
 	if adminPage.NoticeError != "" {
 		w.WriteHeader(400)
-		logger.Error(fmt.Sprintf("POST admin action %v: %v", action, adminPage.NoticeError))
+		logger.Error(fmt.Sprintf("Error when handling admin action %v: %v", action, adminPage.NoticeError))
 	} else if adminPage.NoticeCreate != "" {
 		w.WriteHeader(201)
-		logger.Info(fmt.Sprintf("POST admin action %v [created]: %v", action, adminPage.NoticeCreate))
+		logger.Info(fmt.Sprintf("admin action %v [created]: %v", action, adminPage.NoticeCreate))
 	} else if adminPage.NoticeInfo != "" {
-		logger.Info(fmt.Sprintf("POST admin action %v: %v", action, adminPage.NoticeInfo))
+		logger.Info(fmt.Sprintf("admin action %v: %v", action, adminPage.NoticeInfo))
 	}
 
 	if jsonMode {
@@ -1113,11 +1098,10 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 			jsonErr, marshalErr := json.Marshal(adminPage.NoticeError) // needs to be escaped, otherwise the error might make the JSON response not valid
 			if marshalErr != nil {
 				logger.Error(fmt.Sprintf("Error when marshalling JSON string: %v", marshalErr))
-				w.WriteHeader(500)
-				io.WriteString(w, "Internal Server Error!!")
+				writeHTTP500(w)
 				return
 			}
-			fmt.Fprintf(w, `{"Error": "%v"}`, jsonErr)
+			fmt.Fprintf(w, `{"Error": %v}`, jsonErr)
 			return
 		}
 		if jsonObject != nil {
@@ -1139,12 +1123,10 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 func handleShortUrl(w http.ResponseWriter, r *http.Request) {
 	slug := r.PathValue("slug")
 	sendError := func(err error) {
-		w.WriteHeader(500)
-		io.WriteString(w, "Internal Server Error!!")
+		writeHTTP500(w)
 		logger.Error(fmt.Sprintf("Error when accessing link %v/%v: %v", r.Host, slug, err))
 	}
 
-	logIpAccess(fmt.Sprintf("accessed link %v of %%v from %%v", slug), r)
 	link, err := db.GetLinkByData(r.Host, slug)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -1176,7 +1158,6 @@ func handleRootPath(w http.ResponseWriter, r *http.Request) {
 	if err == sql.ErrNoRows {
 		w.WriteHeader(404)
 		io.WriteString(w, html404)
-		logIpAccess("accessed unset domain %v from %v", r)
 		return
 	}
 
@@ -1186,7 +1167,34 @@ func handleRootPath(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(404)
 		io.WriteString(w, html404)
 	}
-	logIpAccess("accessed root of %v from %v", r)
+}
+
+func logRequestMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		clientIP := getClientIP(r)
+
+		// FIXME: move initial parsing into a higher middleware when that's implemented
+		if err := r.ParseForm(); err != nil {
+			logger.Error(fmt.Sprintf("Failed to parse HTTP form: %v", err))
+			writeHTTP500(w)
+			return
+		}
+		action := r.Form.Get("action")
+		jsonMode := r.Form.Get("json")
+
+		logString := fmt.Sprintf("%v %v%v", r.Method, r.Host, r.URL.EscapedPath())
+		if action != "" {
+			logString += fmt.Sprintf(" ?%v", action)
+		}
+		if jsonMode != "" {
+			logString += " JSON"
+		}
+		if config.LogIp {
+			logString += fmt.Sprintf(" [%v]", clientIP)
+		}
+		logger.Info(logString)
+		next.ServeHTTP(w, r)
+	})
 }
 
 func main() {
@@ -1226,7 +1234,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	auth, err = NewAuthManager(config.DataDir+"/password.key", db)
+	auth, err = newAuthManager(config.DataDir+"/password.key", db)
 	if err == argon2id.ErrIncompatibleVersion || err == argon2id.ErrIncompatibleVariant || err == argon2id.ErrInvalidHash {
 		fmt.Printf("Error when setting up authmanager\nThe password hash could not be read, you may have to delete %v/password.key\nError: %v\n", config.DataDir, err)
 		os.Exit(1)
@@ -1235,6 +1243,9 @@ func main() {
 		fmt.Println("Error when setting up authmanager\n", err)
 		os.Exit(1)
 	}
+	if err := auth.PruneSessions(); err != nil {
+		fmt.Printf("Could not prune authmanager sessions: %v\n", err)
+	}
 
 	logfile, err := os.OpenFile(
 		filepath.Join(config.DataDir, "shorty.log"),
@@ -1242,9 +1253,8 @@ func main() {
 		0644,
 	)
 	if err != nil {
-		// adding a notice of when shorty started to make a "divider" would have no effect, because there is no persistent file to log to
 		logger = slog.New(slog.NewTextHandler(os.Stderr, nil))
-		logger.Warn("Could not make %v/shorty.log, only logging to console, error: %v", config.DataDir, err)
+		logger.Warn(fmt.Sprintf("Could not make %v/shorty.log, only logging to console, error: %v", config.DataDir, err))
 	} else {
 		logger = slog.New(slog.NewMultiHandler(
 			slog.NewTextHandler(os.Stderr, nil),
@@ -1259,14 +1269,14 @@ func main() {
 	mux.HandleFunc("POST /admin", handleAdminPost)
 	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(404)
-		logIpAccess("accessed favicon of %v from %v", r)
 	})
 	mux.HandleFunc("GET /{slug}", handleShortUrl)
 	mux.HandleFunc("GET /{$}", handleRootPath)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(404)
 		io.WriteString(w, html404)
-		logIpAccess("accessed invalid path of %v from %v", r)
 	})
-	logger.Error(fmt.Sprint(http.ListenAndServe(fmt.Sprintf(":%v", config.Port), mux)))
+
+	muxWrapped := logRequestMiddleware(mux)
+	logger.Error(fmt.Sprint(http.ListenAndServe(fmt.Sprintf(":%v", config.Port), muxWrapped)))
 }
