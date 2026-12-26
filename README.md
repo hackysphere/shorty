@@ -22,7 +22,7 @@ a very lightweight link shortener written in go
 - only imports three go dependencies (8 including indirect)
 - 15MB self-contained binary, 6.8MB docker image
 - no javascript!
-- no ai!
+- no ai used during development!
 
 # quickstart
 run through the steps below for your deployment method, then check the console to see your initial login password (and change it!)  
