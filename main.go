@@ -599,17 +599,19 @@ func getClientIP(r *http.Request) string {
 	return clientIP
 }
 
-// required for cookie domain
-func getHostNoPort(host string) string {
-	if strings.ContainsRune(host, ':') {
-		host = host[:strings.LastIndex(host, ":")]
-	}
-	return host
-}
-
 func writeHTTP500(w http.ResponseWriter) {
 	w.WriteHeader(500)
 	io.WriteString(w, "Internal Server Error!!")
+}
+
+// good to do just in case
+func deleteShortyCookies(w http.ResponseWriter, r *http.Request) {
+	cookies := r.CookiesNamed("shorty-auth-session")
+	for _, v := range cookies {
+		v.Expires = time.Now()
+		v.MaxAge = -1
+		http.SetCookie(w, v)
+	}
 }
 
 // pointer to Domain used so that it doesn't have to be declared on each error in this function
@@ -771,11 +773,10 @@ func actionLogin(w http.ResponseWriter, r *http.Request, password string) bool {
 		logger.Error(fmt.Sprintf("Failed to create a session for login: %v", err))
 		return false
 	}
-	// removing cookies is not needed as this *should* override the existing cookie
+	deleteShortyCookies(w, r)
 	sessionCookie := http.Cookie{
 		Name:     "shorty-auth-session",
-		Domain:   getHostNoPort(r.Host),
-		Path:     "/",
+		// no need for domain or path because leaving them blank restricts to current domain
 		Value:    session,
 		Expires:  time.Now().AddDate(0, 6, 0),
 		HttpOnly: true,
@@ -1037,7 +1038,7 @@ func handleAdminPost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if logoutClient {
-		// cookie deletion is handled on next GET request, although with a rate limit increment
+		deleteShortyCookies(w, r)
 		http.Redirect(w, r, clientPath, 303)
 		return
 	}
@@ -1212,14 +1213,7 @@ func authMiddleware(next http.Handler) http.Handler {
 				case ErrAuthSessionExpired:
 					fallthrough
 				case sql.ErrNoRows:
-					expiredCookie := http.Cookie{
-						Name:    "shorty-auth-session",
-						Domain:  getHostNoPort(r.Host),
-						Path:    "/",
-						Expires: time.Time{},
-						MaxAge:  -1,
-					}
-					http.SetCookie(w, &expiredCookie)
+					deleteShortyCookies(w, r)
 				default:
 					logger.Error(fmt.Sprintf("Error when checking session auth token: %v", err))
 				}
