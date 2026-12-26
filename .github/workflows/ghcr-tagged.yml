@@ -24,6 +24,10 @@ jobs:
           username: ${{github.actor}}
           password: ${{secrets.GITHUB_TOKEN}}
 
+      # need to do it this way because the docker build action does not expose the .git folder for go
+      - name: "Checkout"
+        uses: actions/checkout@v7
+
       - name: "Create labels and tag for Docker image"
         id: meta
         uses: docker/metadata-action@v6
@@ -39,6 +43,7 @@ jobs:
         id: push
         uses: docker/build-push-action@v7
         with:
+          context: .  # see checkout step for reasoning
           push: true
           tags: ${{steps.meta.outputs.tags}}
           labels: ${{steps.meta.outputs.labels}}
